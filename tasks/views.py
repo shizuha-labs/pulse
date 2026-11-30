@@ -5632,21 +5632,6 @@ class ItemViewSet(viewsets.ModelViewSet):
             _last_comment_at=Subquery(
                 _comments.order_by('-created_at').values('created_at')[:1]
             ),
-            # PLAT-11156 mechanism 3: pin-staleness signal on the listing
-            # surface. A substantive (non-system) comment newer than the
-            # pinned current_state means the pin predates live work-state —
-            # the exact stale-read class that parked held tasks on pins
-            # instead of comments (SCLI-76). Compared against
-            # current_state_updated_at; a null pin compares against nothing
-            # (SQL NULL match → no rows → count 0 → not stale).
-            _substantive_after_pin=Coalesce(
-                Subquery(
-                    _comments.filter(
-                        created_at__gt=OuterRef('current_state_updated_at'),
-                    ).values('item').annotate(c=Count('id')).values('c')
-                ),
-                0,
-            ),
         )
         serializer = ItemListSerializer(items, many=True)
         return Response({
@@ -13564,6 +13549,106 @@ def _resolve_item(item_id_or_key) -> 'Item':
     raise Item.DoesNotExist(f'Item {item_id_or_key} not found')
 
 
+class EscalationEvidenceAttachView(APIView):
+    """
+    PLAT-13827: receipt-level gen-2 evidence attach.
+    POST /api/items/{item_id}/escalation-evidence-attach/
+
+    Accepts a fresh typed escalation-evidence envelope against the item's
+    latest escalation receipt and re-runs the full evaluation pipeline
+    server-side. Contract (architect-confirmed):
+    1. Authorization parity — the caller must hold transition rights on the
+       target item (same checks as TransitionExecuteView), not just
+       possession of the receipt reference.
+    2. Idempotency — a repeat call whose evidence digest equals the digest
+       already recorded on the gen-2 receipt returns the existing receipt
+       unchanged; only genuinely different digests mint.
+    3. Audit linkage — the gen-2 receipt records the acting seat, the
+       original HOLD reason string, and the resolution.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, item_id):
+        from .services.escalation_routing import EscalationRoutingService
+        from .services.workflow_service import WorkflowValidationError
+
+        try:
+            item = _resolve_item(item_id)
+        except Item.DoesNotExist:
+            return Response(
+                {'error': 'Item not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        # --- Authorization parity with TransitionExecuteView (refinement 1) ---
+        if not PermissionService.get_user_item_queryset(request.user).filter(pk=item.pk).exists():
+            raise NotFound('Item not found')
+        if not ItemProjectPermission().has_object_permission(request, self, item):
+            raise PermissionDenied('You do not have permission to attach escalation evidence to this item.')
+        # PLAT-13562: project visibility is not team authority. A seat on
+        # another team must not mutate this item's escalation state. The
+        # assignee may, and so may a roster member of the item's
+        # assignment_group. Staff keep the operator path. Empty
+        # assignment_group stays on the project check.
+        team = str(getattr(item, 'assignment_group', '') or '').strip().lower()
+        actor_email = str(getattr(request.user, 'email', '') or '')
+        assignee_email = str(getattr(item, 'assignee_email', '') or '')
+        if (
+            team
+            and not getattr(request.user, 'is_staff', False)
+            and actor_email.lower() != assignee_email.lower()
+        ):
+            from .services.permissions import _team_roster_bindings_for_email
+            org_id = getattr(getattr(item, 'project', None), 'org_id', None)
+            bindings = _team_roster_bindings_for_email(actor_email)
+            on_team = (org_id, team) in bindings or (
+                org_id is None and any(name == team for _, name in bindings)
+            )
+            if not on_team:
+                logger.warning(
+                    'PLAT-13562 cross-team escalation-evidence attach refused item=%s team=%s actor=%s',
+                    getattr(item, 'item_key', item.pk), team, actor_email,
+                )
+                raise PermissionDenied(
+                    'You are not on this item\'s team and are not the assignee.'
+                )
+
+        evidence = request.data.get('escalation_evidence') if isinstance(request.data, dict) else None
+        if not isinstance(evidence, dict):
+            return Response(
+                {'error': 'escalation_evidence (object) is required'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        resolution = str(request.data.get('resolution') or '')
+
+        try:
+            item = EscalationRoutingService.attach_evidence(
+                item.pk, user=request.user,
+                escalation_evidence=evidence, resolution=resolution,
+            )
+        except WorkflowValidationError as exc:
+            code = getattr(exc, 'code', '') or ''
+            if code == 'escalation_forbidden':
+                raise PermissionDenied(str(exc))
+            if code == 'stale_escalation_generation':
+                return Response(
+                    {'error': str(exc), 'code': code},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            return Response(
+                {'error': str(exc), 'code': code or 'validation_error'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = getattr(item, '_escalation_receipt_payload', None)
+        return Response({
+            'item_key': getattr(item, 'item_key', None),
+            'item_status': getattr(item, 'status', None),
+            'escalation_receipt': payload,
+        }, status=status.HTTP_200_OK)
+
+
+
 class TransitionExecuteView(APIView):
     """
     Execute a workflow transition on an item.
@@ -13605,8 +13690,13 @@ class TransitionExecuteView(APIView):
             and not getattr(request.user, 'is_staff', False)
             and actor_email.lower() != assignee_email.lower()
         ):
-            from .services.team_authz import actor_on_item_team
-            if not actor_on_item_team(item, actor_email):
+            from .services.permissions import _team_roster_bindings_for_email
+            org_id = getattr(getattr(item, 'project', None), 'org_id', None)
+            bindings = _team_roster_bindings_for_email(actor_email)
+            on_team = (org_id, team) in bindings or (
+                org_id is None and any(name == team for _, name in bindings)
+            )
+            if not on_team:
                 logger.warning(
                     'PLAT-13562 cross-team transition refused item=%s team=%s actor=%s',
                     getattr(item, 'item_key', item.pk), team, actor_email,

@@ -1,7 +1,7 @@
 [
   "tasks/management/commands/pls1386_operator_evidence_canary.py::<module>.Command._seed::edf5e90fc68f4308b1da::1",
   "tasks/services/deployment_events.py::<module>.ensure_failed_deployment_task::8430a7728cb9325bd865::1",
-  "tasks/services/escalation_routing.py::<module>.EscalationRoutingService._execute::ae4ad875967157fa562b::1",
+  "tasks/services/escalation_routing.py::<module>.EscalationRoutingService._commit_plan_and_receipt::c3bbd7484589ebcf6434::1",
   "tasks/services/escalation_routing.py::<module>.EscalationRoutingService._execute_forced_hold::ceac3ec07f717fe2b673::1",
   "tasks/services/false_pass_detector.py::<module>.run_false_pass_detector::59eb21d7986502662898::1",
   "tasks/services/false_pass_detector.py::<module>.run_false_pass_detector::95d33614618c7cd3ae24::1",
