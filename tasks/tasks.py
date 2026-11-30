@@ -14878,6 +14878,20 @@ def sweep_assign_group_queued(
                     if current.project_id else None
                 ),
             )
+            # PLS-1433: urgent work skips the resolver's cap
+            # (_assignment_ignores_wip_cap), so this sweep was seating a full
+            # seat and posting no comment. The returner then shed it. The
+            # shared verdict is the same one the rebalance sweep reads: a seat
+            # it calls full is not a pull target, urgent included.
+            if email and WorkflowService._slot_at_capacity(
+                current, current.assignment_group, email, user_id=uid,
+            ):
+                logger.info(
+                    'queue-assign unseated item=%s team=%s status=%s urgent=%s reason=slot_at_capacity seat=%s',
+                    current.item_key, current.assignment_group, current.status,
+                    _urgent, email,
+                )
+                email = None
             if not email:
                 reason = _queue_assign_miss_reason(current)
                 logger.info(

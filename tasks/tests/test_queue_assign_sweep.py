@@ -92,6 +92,27 @@ class QueueAssignSweepTests(TestCase):
         self.assertEqual(item.assignee_email, self.member.email)
         self.assertEqual(result['queued'], 1)
 
+    def test_full_seat_stays_queued_even_when_urgent(self):
+        # PLS-1433: the resolver skips the cap for urgent work. The sweep
+        # must still refuse a seat the shared verdict calls full, and it
+        # must not write the assignee.
+        item = self._item(status='todo', priority='urgent')
+
+        with patch.object(
+            WorkflowService, '_resolve_team_assignee',
+            return_value=(self.member.id, self.member.email),
+        ), patch.object(
+            WorkflowService, '_slot_at_capacity', return_value=True,
+        ) as verdict:
+            result = self._run()
+
+        item.refresh_from_db()
+        self.assertTrue(verdict.called)
+        self.assertEqual(result['assigned'], 0)
+        self.assertFalse(item.assignee_email)
+        self.assertIsNone(item.assignee_id)
+        self.assertGreaterEqual(result['capability_mismatch'], 1)
+
     def test_urgent_miss_is_not_remembered(self):
         item = self._item(status='todo', priority='urgent')
         with patch.object(
