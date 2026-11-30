@@ -42,7 +42,7 @@ from .views import (
     # Workflow ViewSets
     StatusViewSet, ResolutionViewSet,
     WorkflowViewSet, WorkflowTransitionViewSet,
-    WorkflowSchemeViewSet, TransitionExecuteView, ItemAvailableTransitionsView, ItemRunNowView, ItemSnoozeView, ItemChangeWorkflowView,
+    WorkflowSchemeViewSet, TransitionExecuteView, EscalationEvidenceAttachView, ItemAvailableTransitionsView, ItemRunNowView, ItemSnoozeView, ItemChangeWorkflowView,
     ItemReturnToLaneView, ItemPullRequestStaleArtifactView,
     # Issue types, screens, permissions, SLA, boards, dashboards, automation
     IssueTypeViewSet, IssueTypeSchemeViewSet,
@@ -210,6 +210,8 @@ urlpatterns = [
     # Execute transition on an item
     # Support both numeric ID and item_key (e.g., AT-37) in URL
     path('items/<str:item_id>/execute-transition/', TransitionExecuteView.as_view(), name='item-execute-transition'),
+    # PLAT-13827: receipt-level gen-2 escalation evidence attach
+    path('items/<str:item_id>/escalation-evidence-attach/', EscalationEvidenceAttachView.as_view(), name='item-escalation-evidence-attach'),
     path('items/<str:item_id>/available-transitions/', ItemAvailableTransitionsView.as_view(), name='item-available-transitions'),
     # PLAT-8222 suggestion 3: sanctioned cannot-execute → return-to-lane self-service
     path('items/<str:item_id>/return-to-lane/', ItemReturnToLaneView.as_view(), name='item-return-to-lane'),

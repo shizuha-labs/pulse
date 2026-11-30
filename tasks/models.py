@@ -9399,6 +9399,22 @@ class EscalationRoutingReceipt(models.Model):
     consumed_at = models.DateTimeField(null=True, blank=True, db_index=True)
     consumed_by_transition_id = models.UUIDField(null=True, blank=True)
     dormancy_flagged_at = models.DateTimeField(null=True, blank=True)
+    # PLAT-13827 receipt-level gen-2 evidence attach: provenance of this
+    # receipt. ``transition`` = the normal typed-escalation transition path;
+    # ``evidence_attach`` = the receipt-level attach endpoint that re-evaluates
+    # resubmitted evidence against an existing (gen-1) receipt without going
+    # through the dedup ladder.
+    origin = models.CharField(max_length=32, blank=True, default='transition')
+    supersedes = models.ForeignKey(
+        'self', null=True, blank=True, on_delete=models.PROTECT,
+        related_name='superseded_by',
+    )
+    # Audit linkage (PLAT-1180/1192 sign-off trail): the gen-2 attach receipt
+    # records the original HOLD reason and the resolution outcome so the gate
+    # reopening is reconstructible without re-reading raw payloads. The acting
+    # seat is already carried by actor_subject_id/actor_user_id/actor_email.
+    superseded_hold_reason = models.CharField(max_length=200, blank=True, default='')
+    attach_resolution = models.CharField(max_length=200, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

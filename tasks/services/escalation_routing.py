@@ -81,6 +81,13 @@ BLOCKER_RESULTS = ("mint", "reuse", "suppress_team")
 
 SCHEMA_REPAIR_METADATA_VERSION = "v2"
 
+# PLAT-13827: receipt provenance. ``transition`` receipts come from the normal
+# typed-escalation transition path; ``evidence_attach`` receipts are minted by
+# the receipt-level gen-2 evidence-attach lane (attach_evidence), which
+# re-evaluates resubmitted evidence against an existing receipt.
+ORIGIN_TRANSITION = "transition"
+ORIGIN_EVIDENCE_ATTACH = "evidence_attach"
+
 
 class _PlanFailure(Exception):
     """Expected failure while materializing a disposition plan."""
@@ -208,6 +215,16 @@ def _resolve_source_refs(item: Item, user, refs: Any) -> tuple[list[dict], str]:
         resolved.append({"kind": kind, "id": opaque_id})
     return resolved, ""
 
+
+
+def _evidence_subject(raw: Any) -> str:
+    """Extract the dependency requested_subject from a raw evidence envelope."""
+    if not isinstance(raw, dict):
+        return ""
+    dependency = raw.get("dependency")
+    if isinstance(dependency, dict):
+        return str(dependency.get("requested_subject") or "")
+    return ""
 
 def _prepare_evidence(item: Item, user, raw: Any) -> _PreparedEvidence:
     raw = copy.deepcopy(raw) if isinstance(raw, dict) else {}
@@ -1797,55 +1814,54 @@ class EscalationRoutingService:
                 _typed_escalation_plan=True,
             )
 
-            pre = _state(item)
-            plan = _plan_for(item, transition, prepared, screen_data)
-            plan = _canonicalize_hold_plan(item, plan)
-            blocker_child = None
-            technical_child = None
-            link_ids: list[str] = []
-            try:
-                with transaction.atomic():
-                    blocker_decision = _prepare_required_blocker(
-                        item, plan, transition, pre=pre, user=user,
-                        screen_data=screen_data, prepared=prepared,
-                        repair_reason=prepared.validation_reason,
-                        expected_generation=latest_generation + 1,
-                    )
-                    blocker_child = blocker_decision.blocker
-                    if blocker_decision.parent_group:
-                        plan = replace(plan, target_group=blocker_decision.parent_group)
-                    _apply_parent_plan(item, plan, pre=pre, actor=actor)
-                    if plan.technical_action:
-                        technical_child, link_ids = _create_technical_child(
-                            item, plan, actor=actor,
-                        )
-                    _postcondition(
-                        item, plan, blocker_child, technical_child, blocker_decision,
-                    )
-            except _PlanFailure as exc:
-                # Roll back the failed plan savepoint and commit one owned HOLD
-                # in the still-locked outer transaction.
-                item = Item.objects.select_for_update().get(pk=item_id)
-                dependency_mismatch = exc.reason_code.startswith(
-                    "operator_dependency_",
-                )
-                plan = _Plan(
-                    "schema_repair_hold", "held", exc.reason_code,
-                    "blocked", (
-                        pre.get("assignment_group")
-                        if pre.get("assignment_group") and pre.get("assignee_id") and pre.get("assignee_email")
-                        else "admin-ops"
-                    ),
-                )
-                plan = _canonicalize_hold_plan(item, plan)
+            # PLAT-13827: the plan-commit body is shared with the
+            # receipt-level gen-2 evidence-attach lane (attach_evidence),
+            # which re-evaluates resubmitted evidence against an existing
+            # receipt without re-entering the dedup ladder.
+            return cls._commit_plan_and_receipt(
+                item, transition,
+                user=user, screen_data=screen_data, prepared=prepared,
+                actor=actor, actor_subject=actor_subject,
+                assertion_digest=assertion_digest,
+                disposition_digest=disposition_digest,
+                latest_generation=latest_generation,
+                origin=ORIGIN_TRANSITION,
+            )
+
+    @classmethod
+    def _commit_plan_and_receipt(
+        cls, item, transition, *, user, screen_data, prepared, actor,
+        actor_subject, assertion_digest, disposition_digest, latest_generation,
+        origin=ORIGIN_TRANSITION, supersedes=None,
+        superseded_hold_reason="", attach_resolution="",
+    ) -> Item:
+        """PLAT-13827: commit one typed plan as disposition + receipt.
+
+        Shared by the transition lane (``_execute``) and the receipt-level
+        gen-2 evidence-attach lane (``attach_evidence``). The caller has
+        already run the dedup ladder / stale-generation guard and owns the
+        row lock; this routine materializes the plan (including its owned
+        HOLD on ``_PlanFailure``), mints the append-only records, and stamps
+        the notice outbox.
+        """
+        actor_user_id, actor_email = actor
+        pre = _state(item)
+        plan = _plan_for(item, transition, prepared, screen_data)
+        plan = _canonicalize_hold_plan(item, plan)
+        if supersedes is not None and not attach_resolution:
+            attach_resolution = (
+                f"re_hold:{plan.reason_code}"
+                if plan.classification == "schema_repair_hold"
+                else f"hold_replaced:{plan.classification}"
+            )
+        blocker_child = None
+        technical_child = None
+        link_ids: list[str] = []
+        try:
+            with transaction.atomic():
                 blocker_decision = _prepare_required_blocker(
                     item, plan, transition, pre=pre, user=user,
-                    screen_data=screen_data,
-                    # Never re-enter the corrupt registry identity that caused
-                    # this fail-closed path. The HOLD gets a per-item recovery
-                    # identity while the attempted routed mutations remain
-                    # rolled back in the inner savepoint.
-                    prepared=None if dependency_mismatch else prepared,
+                    screen_data=screen_data, prepared=prepared,
                     repair_reason=prepared.validation_reason,
                     expected_generation=latest_generation + 1,
                 )
@@ -1853,108 +1869,341 @@ class EscalationRoutingService:
                 if blocker_decision.parent_group:
                     plan = replace(plan, target_group=blocker_decision.parent_group)
                 _apply_parent_plan(item, plan, pre=pre, actor=actor)
-                technical_child = None
-                link_ids = []
-                _postcondition(item, plan, blocker_child, None, blocker_decision)
-
-            primary_child = technical_child or blocker_child
-            generation = latest_generation + 1
-            final = _state(item)
-            final["child_item_key"] = primary_child.item_key if primary_child else None
-            recipients = _notice_recipients(item, plan)
-            outbox = EscalationRoutingNotificationOutbox.objects.create(
-                item=item,
-                disposition_digest=disposition_digest,
-                recipients=recipients,
-                payload={
-                    "item_key": item.item_key,
-                    "classification": plan.classification,
-                    "outcome": plan.outcome,
-                    "reason_code": plan.reason_code,
-                    "blocker_result": blocker_decision.result,
-                    "generation": generation,
-                    "final_state": final,
-                },
+                if plan.technical_action:
+                    technical_child, link_ids = _create_technical_child(
+                        item, plan, actor=actor,
+                    )
+                _postcondition(
+                    item, plan, blocker_child, technical_child, blocker_decision,
+                )
+        except _PlanFailure as exc:
+            # Roll back the failed plan savepoint and commit one owned HOLD
+            # in the still-locked outer transaction.
+            item = Item.objects.select_for_update().get(pk=item.pk)
+            dependency_mismatch = exc.reason_code.startswith(
+                "operator_dependency_",
             )
-            disposition_id = uuid.uuid4()
-            receipt_id = uuid.uuid4()
-
-            Comment.objects.create(
-                item=item,
-                author_id=actor_user_id or 0,
-                author_email=actor_email or "system@pulse",
-                content=_comment_text(plan, generation, primary_child),
+            plan = _Plan(
+                "schema_repair_hold", "held", exc.reason_code,
+                "blocked", (
+                    pre.get("assignment_group")
+                    if pre.get("assignment_group") and pre.get("assignee_id") and pre.get("assignee_email")
+                    else "admin-ops"
+                ),
             )
-            meta = dict(item.metadata or {})
-            meta["escalation_routing_gate"] = {
-                "mechanism": "PLAT-4609 typed escalation routing",
-                "disposition_id": str(disposition_id),
-                "receipt_id": str(receipt_id),
-                "generation": generation,
+            plan = _canonicalize_hold_plan(item, plan)
+            if supersedes is not None and not attach_resolution:
+                attach_resolution = f"re_hold:{plan.reason_code}"
+            blocker_decision = _prepare_required_blocker(
+                item, plan, transition, pre=pre, user=user,
+                screen_data=screen_data,
+                # Never re-enter the corrupt registry identity that caused
+                # this fail-closed path. The HOLD gets a per-item recovery
+                # identity while the attempted routed mutations remain
+                # rolled back in the inner savepoint.
+                prepared=None if dependency_mismatch else prepared,
+                repair_reason=prepared.validation_reason,
+                expected_generation=latest_generation + 1,
+            )
+            blocker_child = blocker_decision.blocker
+            if blocker_decision.parent_group:
+                plan = replace(plan, target_group=blocker_decision.parent_group)
+            _apply_parent_plan(item, plan, pre=pre, actor=actor)
+            technical_child = None
+            link_ids = []
+            _postcondition(item, plan, blocker_child, None, blocker_decision)
+
+        primary_child = technical_child or blocker_child
+        generation = latest_generation + 1
+        final = _state(item)
+        final["child_item_key"] = primary_child.item_key if primary_child else None
+        recipients = _notice_recipients(item, plan)
+        outbox = EscalationRoutingNotificationOutbox.objects.create(
+            item=item,
+            disposition_digest=disposition_digest,
+            recipients=recipients,
+            payload={
+                "item_key": item.item_key,
                 "classification": plan.classification,
                 "outcome": plan.outcome,
                 "reason_code": plan.reason_code,
-            }
-            item.metadata = meta
-            item._suppress_standard_notifications = True
-            item.save(update_fields=["metadata", "updated_at"])
+                "blocker_result": blocker_decision.result,
+                "generation": generation,
+                "final_state": final,
+            },
+        )
+        disposition_id = uuid.uuid4()
+        receipt_id = uuid.uuid4()
 
-            disposition = EscalationRoutingDisposition.objects.create(
-                id=disposition_id,
-                organization_id=item.project.org_id,
-                project=item.project,
+        attach_note = ""
+        if supersedes is not None:
+            # PLAT-13827 audit linkage: one human-readable line so the
+            # sign-off trail reconstructs why the gate reopened.
+            attach_note = (
+                f"PLAT-13827 gen-2 evidence attach (supersedes receipt "
+                f"{supersedes.id}; original HOLD reason: "
+                f"{superseded_hold_reason or 'n/a'}): "
+            )
+        Comment.objects.create(
+            item=item,
+            author_id=actor_user_id or 0,
+            author_email=actor_email or "system@pulse",
+            content=attach_note + _comment_text(plan, generation, primary_child),
+        )
+        meta = dict(item.metadata or {})
+        meta["escalation_routing_gate"] = {
+            "mechanism": "PLAT-4609 typed escalation routing",
+            "disposition_id": str(disposition_id),
+            "receipt_id": str(receipt_id),
+            "generation": generation,
+            "classification": plan.classification,
+            "outcome": plan.outcome,
+            "reason_code": plan.reason_code,
+            "origin": origin,
+        }
+        if supersedes is not None:
+            # PLAT-13827 audit linkage: the reopened gate points back at the
+            # receipt it supersedes; the receipt row itself carries the
+            # original HOLD reason and the resolution.
+            meta["escalation_routing_gate"]["superseded_receipt_id"] = str(
+                supersedes.id
+            )
+        item.metadata = meta
+        item._suppress_standard_notifications = True
+        item.save(update_fields=["metadata", "updated_at"])
+
+        disposition = EscalationRoutingDisposition.objects.create(
+            id=disposition_id,
+            organization_id=item.project.org_id,
+            project=item.project,
+            item=item,
+            transition_id=transition.id,
+            source_generation=prepared.source_generation,
+            generation=generation,
+            disposition_digest=disposition_digest,
+            schema_version=SCHEMA,
+            classification=plan.classification,
+            outcome=plan.outcome,
+            reason_code=plan.reason_code,
+            blocker_dependency_key=blocker_decision.dependency_key,
+            blocker_result=blocker_decision.result,
+            normalized_evidence=prepared.normalized,
+            pre_state=pre,
+            final_state=final,
+            child_item=primary_child,
+            link_ids=link_ids,
+            catalog_service_ref=plan.catalog_service_ref,
+            catalog_generation=plan.catalog_generation,
+            notification_outbox_id=outbox.id,
+        )
+        receipt = EscalationRoutingReceipt.objects.create(
+            id=receipt_id,
+            organization_id=item.project.org_id,
+            project=item.project,
+            item=item,
+            transition_id=transition.id,
+            actor_subject_id=actor_subject,
+            actor_user_id=actor_user_id,
+            actor_email=actor_email,
+            actor_assertion_digest=assertion_digest,
+            primary_request_id=prepared.request_id,
+            source_generation=prepared.source_generation,
+            disposition=disposition,
+            classification=plan.classification,
+            outcome=plan.outcome,
+            reason_code=plan.reason_code,
+            final_state=final,
+            origin=origin,
+            supersedes=supersedes,
+            superseded_hold_reason=superseded_hold_reason,
+            attach_resolution=attach_resolution,
+        )
+        EscalationRoutingRequest.objects.create(
+            item=item,
+            request_id=prepared.request_id,
+            actor_assertion_digest=assertion_digest,
+            receipt=receipt,
+        )
+        item._escalation_receipt_payload = _receipt_payload(receipt, replayed=False)
+        if (
+            blocker_child is not None
+            and not plan.reason_code.startswith("operator_dependency_")
+        ):
+            from .external_wait import admit_human_escalation
+            admit_human_escalation(blocker_child, disposition, user=user)
+        transaction.on_commit(lambda: cls._enqueue_notice(outbox.id))
+        return item
+
+    @staticmethod
+    def _attach_team_authority(item: Item, user) -> None:
+        """PLAT-13827 refinement 1 (service-side): transition-rights parity.
+
+        Mirrors the TransitionExecuteView PLAT-13562 team-authority gate so the
+        attach lane cannot be reached around the view from any other entry
+        point. Project visibility alone is NOT team authority: a seat on
+        another team must not replace an item's HOLD, even while holding a
+        receipt reference.
+        """
+        from .permissions import _team_roster_bindings_for_email
+        from .workflow_service import WorkflowValidationError
+
+        team = str(getattr(item, "assignment_group", "") or "").strip().lower()
+        actor_email = str(getattr(user, "email", "") or "").lower()
+        assignee_email = str(getattr(item, "assignee_email", "") or "").lower()
+        if (
+            team
+            and not getattr(user, "is_staff", False)
+            and actor_email != assignee_email
+        ):
+            org_id = getattr(getattr(item, "project", None), "org_id", None)
+            bindings = _team_roster_bindings_for_email(actor_email)
+            on_team = (org_id, team) in bindings or (
+                org_id is None and any(name == team for _, name in bindings)
+            )
+            if not on_team:
+                raise WorkflowValidationError(
+                    "You are not on this item's team and are not the assignee",
+                    code="escalation_forbidden",
+                )
+
+    @classmethod
+    def attach_evidence(
+        cls, item_id: int, *, user, escalation_evidence, resolution: str = "",
+    ) -> Item:
+        """PLAT-13827: receipt-level gen-2 evidence attach.
+
+        The dedup ladder in ``_execute`` replays gen-1 receipts without
+        evaluating resubmitted evidence, which left gen-1
+        ``schema_repair_hold`` dispositions unrepairable from any seat
+        (HIVE-3044, PLAT-11675). This lane accepts a fresh typed evidence
+        envelope against the item's latest receipt, re-runs the full pipeline
+        server-side (``_prepare_evidence`` -> ``_plan_for`` ->
+        ``_canonicalize_hold_plan`` -> plan commit), and mints a gen-2 receipt
+        linked to the superseded one.
+
+        Contract (architect-confirmed, aoi):
+        1. Authorization parity — the caller must hold transition rights on
+           the target item (same gates as the transition API), not just
+           possession of the receipt reference.
+        2. Idempotency — a repeat call whose evidence digest equals the digest
+           already recorded on the gen-2 receipt returns the existing receipt
+           unchanged; only genuinely different digests mint.
+        3. Audit linkage — the gen-2 receipt records the acting seat, the
+           original HOLD reason string, and the resolution, so the sign-off
+           trail reconstructs why the gate reopened.
+        """
+        from .package_guard import package_of_tasks_reason
+        from .workflow_service import WorkflowService, WorkflowValidationError
+        from ..models import WorkflowTransition
+
+        with transaction.atomic():
+            item = Item.objects.select_for_update().get(pk=item_id)
+
+            latest = EscalationRoutingDisposition.objects.filter(item=item).order_by(
+                "-generation"
+            ).first()
+            if latest is None:
+                raise WorkflowValidationError(
+                    f"Item {item.item_key or item.pk} has no escalation receipt "
+                    "to attach evidence to",
+                    code="no_escalation_receipt",
+                )
+            gen1_receipt = EscalationRoutingReceipt.objects.filter(
+                item=item, disposition_id=latest.id,
+            ).order_by("created_at").first()
+            if gen1_receipt is None:  # pragma: no cover - defensive
+                raise WorkflowValidationError(
+                    "Latest escalation disposition has no receipt",
+                    code="no_escalation_receipt",
+                )
+            transition = WorkflowTransition.objects.get(id=gen1_receipt.transition_id)
+
+            # Refinement 1: authorization parity with the transition API —
+            # team authority (PLAT-13562 shape), then visibility + transition
+            # conditions.
+            cls._attach_team_authority(item, user)
+            cls._authorize(item, transition, user)
+
+            package_reason = package_of_tasks_reason(
+                "\n".join(part for part in (
+                    item.title or "",
+                    _evidence_subject(escalation_evidence),
+                    str(resolution or ""),
+                ) if part),
+                item.description or "",
+            )
+            if package_reason:
+                raise WorkflowValidationError(
+                    f"Cannot escalate {item.item_key or item.pk}: {package_reason}",
+                    code="PACKAGE_FORBIDDEN",
+                )
+
+            prepared = _prepare_evidence(item, user, escalation_evidence)
+            actor_subject, actor_user_id, actor_email = _actor_identity(item, user)
+            assertion_digest, disposition_digest = _digests(
+                item, transition, prepared, actor_subject,
+            )
+
+            # PLS-1195 request-id idempotency, attach lane: a reused request_id
+            # with the same evidence replays the prior receipt; with different
+            # evidence it is a hard error (never a silent state change).
+            request = EscalationRoutingRequest.objects.select_related(
+                "receipt__disposition"
+            ).filter(item=item, request_id=prepared.request_id).first()
+            if request:
+                if request.actor_assertion_digest != assertion_digest:
+                    raise WorkflowValidationError(
+                        "Escalation request_id was already used with different evidence",
+                        code="idempotency_key_reused",
+                    )
+                item._escalation_receipt_payload = _receipt_payload(
+                    request.receipt, replayed=True,
+                )
+                return item
+
+            # Refinement 2: identical resubmission is a no-op that returns the
+            # existing gen-2 receipt unchanged. The unique constraint
+            # (item, actor_subject_id, source_generation, actor_assertion_digest)
+            # carries the evidence digest, so a digest match IS the same
+            # evidence from this seat.
+            prior_attach = EscalationRoutingReceipt.objects.select_related(
+                "disposition"
+            ).filter(
                 item=item,
-                transition_id=transition.id,
-                source_generation=prepared.source_generation,
-                generation=generation,
+                origin=ORIGIN_EVIDENCE_ATTACH,
+                actor_assertion_digest=assertion_digest,
+            ).first()
+            if prior_attach:
+                item._escalation_receipt_payload = _receipt_payload(
+                    prior_attach, replayed=True,
+                )
+                return item
+
+            latest_generation = latest.generation
+            if prepared.source_generation != latest_generation:
+                raise WorkflowValidationError(
+                    f"Stale escalation generation: expected {latest_generation}",
+                    code="stale_escalation_generation",
+                )
+
+            item = cls._commit_plan_and_receipt(
+                item, transition,
+                user=user,
+                screen_data={"comment": str(resolution or "")} if resolution else {},
+                prepared=prepared,
+                actor=(actor_user_id, actor_email),
+                actor_subject=actor_subject,
+                assertion_digest=assertion_digest,
                 disposition_digest=disposition_digest,
-                schema_version=SCHEMA,
-                classification=plan.classification,
-                outcome=plan.outcome,
-                reason_code=plan.reason_code,
-                blocker_dependency_key=blocker_decision.dependency_key,
-                blocker_result=blocker_decision.result,
-                normalized_evidence=prepared.normalized,
-                pre_state=pre,
-                final_state=final,
-                child_item=primary_child,
-                link_ids=link_ids,
-                catalog_service_ref=plan.catalog_service_ref,
-                catalog_generation=plan.catalog_generation,
-                notification_outbox_id=outbox.id,
+                latest_generation=latest_generation,
+                origin=ORIGIN_EVIDENCE_ATTACH,
+                supersedes=gen1_receipt,
+                superseded_hold_reason=latest.reason_code,
             )
-            receipt = EscalationRoutingReceipt.objects.create(
-                id=receipt_id,
-                organization_id=item.project.org_id,
-                project=item.project,
-                item=item,
-                transition_id=transition.id,
-                actor_subject_id=actor_subject,
-                actor_user_id=actor_user_id,
-                actor_email=actor_email,
-                actor_assertion_digest=assertion_digest,
-                primary_request_id=prepared.request_id,
-                source_generation=prepared.source_generation,
-                disposition=disposition,
-                classification=plan.classification,
-                outcome=plan.outcome,
-                reason_code=plan.reason_code,
-                final_state=final,
+            # The gen-1 receipt is spent by the supersession (first-stamp-wins).
+            mark_receipt_consumed(
+                gen1_receipt, transition_id=transition.id,
             )
-            EscalationRoutingRequest.objects.create(
-                item=item,
-                request_id=prepared.request_id,
-                actor_assertion_digest=assertion_digest,
-                receipt=receipt,
-            )
-            item._escalation_receipt_payload = _receipt_payload(receipt, replayed=False)
-            if (
-                blocker_child is not None
-                and not plan.reason_code.startswith("operator_dependency_")
-            ):
-                from .external_wait import admit_human_escalation
-                admit_human_escalation(blocker_child, disposition, user=user)
-            transaction.on_commit(lambda: cls._enqueue_notice(outbox.id))
             return item
 
     @classmethod
