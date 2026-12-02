@@ -269,7 +269,12 @@ class CompanyStateTelemetryAdapterTests(TestCase):
             timeouts.append(timeout)
             return self._prometheus_response(params["query"])
 
-        ticks = iter([0.0] + [index * 0.05 for index in range(1, 10)])
+        # One tick for the deadline, then one per query that actually runs.
+        # The provider-freshness query has no fixture row, so it returns an
+        # empty vector and the requests/tokens queries never fire. That is 10
+        # queries and 11 clock reads. Premerge run 11521 exhausted a 10-tick
+        # iterator; run 11523 then showed the real count is 10, not 12.
+        ticks = iter([0.0] + [index * 0.05 for index in range(1, 11)])
         with self._org(), patch.dict(
             os.environ, {"COMPANY_STATE_SOURCE_TIMEOUT_SECONDS": "1"}, clear=False,
         ), patch(
@@ -278,7 +283,10 @@ class CompanyStateTelemetryAdapterTests(TestCase):
             "tasks.services.company_state.requests.get", side_effect=response,
         ):
             CompanyStateSnapshotService(org_slug="shizuha", now=self.now)._cortex_section()
-        self.assertEqual(len(timeouts), 9)
+        # 9 original queries plus the provider-freshness query. Its fixture
+        # answer is an empty vector, which fails the tranche closed before
+        # the requests and tokens queries run.
+        self.assertEqual(len(timeouts), 10)
         self.assertLess(timeouts[-1], timeouts[0])
         self.assertTrue(all(0 < timeout <= 1 for timeout in timeouts))
 
@@ -318,6 +326,7 @@ class CompanyStateTelemetryAdapterTests(TestCase):
         return {
             "schema": "hive.company_state.fleet.v1",
             "schema_version": "hive.company_state.fleet.v1",
+            "org_slug": "shizuha",
             "observed_at": self.now.isoformat(),
             "scope": "platform_aggregate",
             "tenants": {
@@ -1247,7 +1256,12 @@ class CompanyStateBooksFinanceTests(SimpleTestCase):
         self.assertEqual(section["state"], "not_configured")
         self.assertEqual(section["data"]["source_availability"], "source_dark")
         self.assertIsNone(section["data"]["finance"])
-        self.assertNotEqual(section["errors"][0]["related_task"], "VEN-99")
+        # PLS-1516: the explanation lives in data.reason and errors stay empty,
+        # so a not_configured Books answer contributes no missing_inputs[] entry
+        # and can never name the terminal VEN-99 owner. Premerge run 11525
+        # indexed errors[0] and raised IndexError.
+        self.assertEqual(section["errors"], [])
+        self.assertIn("not configured", section["data"]["reason"])
 
     def test_409_config_required(self):
         service = self._service()

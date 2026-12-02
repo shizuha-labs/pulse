@@ -9,6 +9,7 @@ reported as ``null``/``not_configured`` instead of silent zeroes.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -86,10 +87,21 @@ _MINUTE_REF_RE = re.compile(
     r'(?P<page>[0-9a-f-]{36})`(?:,|\s*\()?\s*version\s+(?P<version>\d+)',
     re.IGNORECASE | re.DOTALL,
 )
+# PLS-1516: bounded structured completion block. When a cycle comment carries
+# this fenced JSON block, it supersedes the strict prose format; the prose
+# parser remains the legacy fallback so old cycles keep working.
+_DIRECTIVES_BLOCK_RE = re.compile(
+    r"```company-state-directives\.v1\s*\n(?P<body>\{.*?\})\s*\n```",
+    re.IGNORECASE | re.DOTALL,
+)
+_DIRECTIVES_BLOCK_MAX_KEYS = 3
+_DIRECTIVES_BLOCK_MAX_KEY_LENGTH = 50
 CORTEX_FRESHNESS_FAMILIES = (
     "cortex_backend_healthy",
     "cortex_model_backends_expected",
     "cortex_model_backends_healthy",
+    "cortex_provider_requests_total",
+    "cortex_provider_tokens_total",
     "cortex_vllm_route_fallback_total",
     "gb10_gpu_utilization_percent",
     "vllm:generation_tokens_total",
@@ -854,19 +866,7 @@ class CompanyStateSnapshotService:
             return self._section(
                 state="not_configured",
                 sources=sources,
-                errors=[self._adapter_error(
-                    source="books",
-                    message=(
-                        f"Books company not configured for org {self.org.id} "
-                        f"({code or 'company_not_configured'})"
-                    ),
-                    required_action=(
-                        "Configure the Books company/accounting for this "
-                        "organization before finance data can be exposed."
-                    ),
-                    owner_group="accounting",
-                    related_task="PLAT-5899",
-                )],
+                errors=[],
                 data=self._books_not_configured_data(),
                 stale_after_seconds=OPTIONAL_UNAVAILABLE_STALE_AFTER,
                 as_of=None,
@@ -875,22 +875,13 @@ class CompanyStateSnapshotService:
             code = payload.get("code") if isinstance(payload, dict) else None
             if lkg_key is not None:
                 BOOKS_LKG.purge_org_period(self.org.id, lkg_key[4])
+            # PLS-1516: honest empty-error source-dark surface; the required
+            # configuration lives in data.reason, so the section contributes
+            # no missing_inputs[] entry.
             return self._section(
                 state="not_configured",
                 sources=sources,
-                errors=[self._adapter_error(
-                    source="books",
-                    message=(
-                        f"Books accounting configuration required for org "
-                        f"{self.org.id} ({code or 'accounting_configuration_required'})"
-                    ),
-                    required_action=(
-                        "Set the Books company accounting timezone/currency/fiscal "
-                        "period; no guessed timezone or currency is used."
-                    ),
-                    owner_group="accounting",
-                    related_task="PLAT-5899",
-                )],
+                errors=[],
                 data=self._books_not_configured_data(),
                 stale_after_seconds=OPTIONAL_UNAVAILABLE_STALE_AFTER,
                 as_of=None,
@@ -990,11 +981,22 @@ class CompanyStateSnapshotService:
             },
         }
 
-    @staticmethod
-    def _books_not_configured_data() -> dict[str, Any]:
+    def _books_not_configured_data(self) -> dict[str, Any]:
         return {
             "finance": None,
             "source_availability": "source_dark",
+            # PLS-1516: the honest source-dark metadata replaces the ownerless
+            # data=null + terminal-VEN-99 error. The explanation lives here,
+            # and errors stay empty so the section contributes no
+            # missing_inputs[] entry until a reviewed delegated principal
+            # exists.
+            "checked_at": self.now.isoformat(),
+            "supported_path": BOOKS_FINANCE_SUMMARY_PATH,
+            "auth_contract": (
+                "Pulse forwards the current caller Bearer per request; "
+                "no Pulse-held service principal exists"
+            ),
+            "reason": "Books company/accounting is not configured for this organization",
             "venture_attribution": {
                 "state": "not_configured",
                 "income_by_venture": None,
@@ -1261,6 +1263,33 @@ class CompanyStateSnapshotService:
         rounded = round(value)
         return int(rounded) if abs(value - rounded) < 1e-9 else value
 
+    @staticmethod
+    def _prometheus_labeled_rows(
+        result: list[dict[str, Any]],
+    ) -> list[tuple[dict[str, str], float]]:
+        """Return ``(labels, value)`` pairs for a labeled Prometheus vector.
+
+        Malformed rows raise SourceAdapterError, so a bad series degrades
+        explicitly instead of silently contributing a zero.
+        """
+        pairs: list[tuple[dict[str, str], float]] = []
+        for row in result:
+            if not isinstance(row, dict):
+                raise SourceAdapterError("Prometheus row is not an object")
+            raw = row.get("value")
+            if not isinstance(raw, list) or len(raw) != 2:
+                raise SourceAdapterError("Prometheus sample has no [timestamp, value]")
+            try:
+                value = float(raw[1])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise SourceAdapterError("Prometheus sample value is malformed") from exc
+            if value != value or value in (float("inf"), float("-inf")):
+                raise SourceAdapterError("Prometheus sample is non-finite")
+            labels = row.get("metric") if isinstance(row.get("metric"), dict) else {}
+            clean = {str(k): str(v) for k, v in labels.items() if k != "__name__"}
+            pairs.append((clean, value))
+        return pairs
+
     def _cortex_section(self) -> dict[str, Any]:
         sources = [{"system": "prometheus", "ref": "Cortex/vLLM live metric queries"}]
         if not self._global_telemetry_allowed():
@@ -1440,26 +1469,120 @@ class CompanyStateSnapshotService:
                 related_task="PLAT-4775",
             ))
 
-        # No approved provider-labelled request/timeout series exists today.
-        # Keep the unknown explicit instead of assigning token volume to a
-        # provider or treating route fallback count as a timeout count.
-        data["provider_usage_last_24h"] = None
-        data["provider_timeout_signals_last_24h"] = None
-        errors.append(self._adapter_error(
-            source="cortex",
-            message="provider-labelled usage/timeout metrics are not exported",
-            required_action="Export org-safe provider usage and timeout counters.",
-            owner_group="cortex",
-            related_task="PLAT-4775",
-        ))
+        # PLS-1516: consume the provider-labelled counters exported by the
+        # merged cortex#51 tranche. increase(...[24h]) over the labeled
+        # vectors, tri-state at the family level: an empty/partial/non-finite
+        # or stale series is unknown/degraded, never zero.
+        provider_sample_time: datetime | None = None
+        provider_known = True
+        provider_error: str | None = None
+        requests_pairs: list[tuple[dict[str, str], float]] = []
+        tokens_pairs: list[tuple[dict[str, str], float]] = []
+        try:
+            provider_freshness_query = (
+                "min(timestamp(cortex_provider_requests_total)) or "
+                "min(timestamp(cortex_provider_tokens_total))"
+            )
+            freshness_result = self._prometheus_query(base, provider_freshness_query, deadline)
+            if not freshness_result:
+                raise SourceAdapterError(
+                    "provider-series freshness query returned an empty vector"
+                )
+            freshness_value, _evaluation_time = self._prometheus_value(freshness_result)
+            provider_sample_time = datetime.fromtimestamp(freshness_value, tz=dt_timezone.utc)
+            provider_age = max(0.0, (self.now - provider_sample_time).total_seconds())
+            if provider_age > EXTERNAL_SOURCE_STALE_AFTER:
+                raise SourceAdapterError(
+                    f"provider-series raw sample is stale ({int(provider_age)}s old; "
+                    f"limit {EXTERNAL_SOURCE_STALE_AFTER}s)"
+                )
+            requests_result = self._prometheus_query(
+                base, "increase(cortex_provider_requests_total[24h])", deadline,
+            )
+            requests_pairs = self._prometheus_labeled_rows(requests_result)
+            if not requests_pairs:
+                raise SourceAdapterError("provider request counter returned an empty vector")
+            for labels, _value in requests_pairs:
+                if not labels.get("provider") or not labels.get("result"):
+                    raise SourceAdapterError(
+                        "provider request counter is missing provider/result labels"
+                    )
+            tokens_result = self._prometheus_query(
+                base, "increase(cortex_provider_tokens_total[24h])", deadline,
+            )
+            tokens_pairs = self._prometheus_labeled_rows(tokens_result)
+            if not tokens_pairs:
+                raise SourceAdapterError("provider token counter returned an empty vector")
+            for labels, _value in tokens_pairs:
+                if not labels.get("provider") or not labels.get("direction"):
+                    raise SourceAdapterError(
+                        "provider token counter is missing provider/direction labels"
+                    )
+        except (requests.RequestException, SourceAdapterError, ValueError, OverflowError) as exc:
+            provider_known = False
+            provider_error = str(exc)
+
+        if provider_known:
+            by_provider_requests: dict[str, float] = {}
+            by_provider_timeouts: dict[str, float] = {}
+            for labels, value in requests_pairs:
+                provider = labels["provider"].strip().lower()
+                by_provider_requests[provider] = by_provider_requests.get(provider, 0.0) + value
+                if labels["result"].strip().lower() == "timeout":
+                    by_provider_timeouts[provider] = by_provider_timeouts.get(provider, 0.0) + value
+            by_provider_tokens: dict[str, float] = {}
+            for labels, value in tokens_pairs:
+                provider = labels["provider"].strip().lower()
+                by_provider_tokens[provider] = by_provider_tokens.get(provider, 0.0) + value
+            # A provider with request rows but no timeout rows is a REAL zero:
+            # the request counter is per-result labelled and fresh, so absence
+            # of a timeout row is an honest zero, not an unknown.
+            data["provider_usage_last_24h"] = {
+                "known": True,
+                "value": {
+                    "by_provider": {
+                        provider: {
+                            "requests_last_24h": self._number(total),
+                            "tokens_last_24h": self._number(by_provider_tokens.get(provider, 0.0)),
+                        }
+                        for provider, total in sorted(by_provider_requests.items())
+                    },
+                },
+            }
+            data["provider_timeout_signals_last_24h"] = {
+                "known": True,
+                "value": {
+                    "by_provider": {
+                        provider: self._number(by_provider_timeouts.get(provider, 0.0))
+                        for provider in sorted(by_provider_requests)
+                    },
+                },
+            }
+            sample_times.append(provider_sample_time)
+        else:
+            # Unknown is explicit: known=false and value=null (load-bearing
+            # tri-state invariant), never a silent zero.
+            data["provider_usage_last_24h"] = {"known": False, "value": None}
+            data["provider_timeout_signals_last_24h"] = {"known": False, "value": None}
+            errors.append(self._adapter_error(
+                source="cortex",
+                message=f"provider usage/timeout counters invalid: {provider_error}",
+                required_action="Restore fresh provider-labelled request/token counters.",
+                owner_group="cortex",
+                related_task="PLAT-4775",
+            ))
 
         state = "degraded" if errors else "ok"
         if not sample_times:
             state = "unavailable"
+        # PLS-1516: an unknown provider family is still data. known=false with
+        # value=null is the tri-state answer, and dropping data to None hides
+        # it (premerge run 11529, empty counters). Only a section that never
+        # built a payload has nothing to report.
         return self._section(
             state=state,
             sources=sources,
-            data=data if sample_times else None,
+            data=data if (sample_times or "provider_usage_last_24h" in data) else None,
             errors=errors,
             stale_after_seconds=EXTERNAL_SOURCE_STALE_AFTER,
             # The oldest contributing sample is the conservative section age.
@@ -1520,10 +1643,22 @@ class CompanyStateSnapshotService:
             payload = self._response_json(response, source="Hive company-state")
             if payload.get("schema_version") != "hive.company_state.fleet.v1":
                 raise SourceAdapterError("Hive company-state returned an unsupported schema")
+            # A not_configured answer carries no tenant data, so it is safe
+            # before the org echo. Hive returns this for an org that has no
+            # fleet source; requiring an echo here turned that answer into
+            # unavailable (premerge run 11488).
             if payload.get("status") == "not_configured":
                 return self._section(
                     state="not_configured", sources=sources, data=None, errors=[], as_of=None,
                     stale_after_seconds=EXTERNAL_SOURCE_STALE_AFTER,
+                )
+            # PLS-1516: any payload that carries data must echo the requested
+            # org. An unknown/wrong org fails closed (constant-time compare),
+            # never serving a platform aggregate to the wrong tenant.
+            echoed_org = str(payload.get("org_slug") or "").strip().lower()
+            if not echoed_org or not hmac.compare_digest(echoed_org, self.org.slug.lower()):
+                raise SourceAdapterError(
+                    "Hive company-state org echo is missing or mismatched; failing closed"
                 )
             if payload.get("scope") != "platform_aggregate":
                 raise SourceAdapterError("Hive company-state returned an invalid scope")
@@ -1690,10 +1825,71 @@ class CompanyStateSnapshotService:
                 keys.append(match.group(0))
         return keys
 
+    @staticmethod
+    def _parse_directives_block(content: str) -> tuple[list[str], dict[str, Any] | None] | None:
+        """Parse the bounded ``company-state-directives.v1`` completion block.
+
+        Returns ``(directive_keys, minutes_ref)`` for a valid block, or None
+        when the comment carries no valid block (legacy prose then applies).
+        Bounds: at most 3 keys, each <=50 chars and matching ITEM-KEY shape;
+        minutes ref must carry a 36-char uuid page id and an int version.
+        """
+        marker = _DIRECTIVES_BLOCK_RE.search(content or "")
+        if not marker:
+            return None
+        try:
+            payload = json.loads(marker.group("body"))
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        keys = payload.get("top_directives")
+        minutes = payload.get("latest_minutes_ref")
+        if not isinstance(keys, list) or not keys:
+            return None
+        cleaned: list[str] = []
+        for value in keys[:_DIRECTIVES_BLOCK_MAX_KEYS]:
+            if not isinstance(value, str):
+                return None
+            key = value.strip().upper()
+            if not key or len(key) > _DIRECTIVES_BLOCK_MAX_KEY_LENGTH:
+                return None
+            if not re.fullmatch(r"[A-Z][A-Z0-9]+-\d+", key):
+                return None
+            if key not in cleaned:
+                cleaned.append(key)
+        if not cleaned:
+            return None
+        minutes_ref = None
+        if isinstance(minutes, dict):
+            page = str(minutes.get("page_id") or "").strip().lower()
+            try:
+                version = int(minutes.get("version"))
+            except (TypeError, ValueError):
+                version = None
+            if re.fullmatch(r"[0-9a-f-]{36}", page) and version is not None:
+                minutes_ref = {
+                    "page_id": page,
+                    "version": version,
+                    "source_task": "PLAT-1189",
+                    "published_at": None,
+                }
+        return cleaned, minutes_ref
+
     def _current_cycle_metadata(self, parent: Item) -> tuple[Comment | None, list[str], dict[str, Any] | None]:
         comments = Comment.objects.filter(item=parent).exclude(author_email="system@pulse").order_by(
             "-created_at"
         )[:50]
+        # PLS-1516: the bounded structured block supersedes prose when a
+        # comment carries one; legacy prose parsing remains the fallback so
+        # strict formatting stops being load-bearing for directive item 5.
+        for comment in comments:
+            parsed = self._parse_directives_block(comment.content or "")
+            if parsed:
+                keys, minutes = parsed
+                if minutes is not None:
+                    minutes["published_at"] = comment.created_at.isoformat()
+                return comment, keys, minutes
         for comment in comments:
             content = comment.content or ""
             if not re.search(r"\bCycle\s+#?\d+\s+complete\b", content, re.IGNORECASE):
