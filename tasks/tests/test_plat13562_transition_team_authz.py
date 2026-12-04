@@ -80,6 +80,28 @@ class _TransitionFixture(APITestCase):
         cls.transition = WorkflowTransition.objects.create(
             workflow=cls.workflow, name='Start Work',
             from_status='todo', to_status='in_progress')
+        # Interim architect ruling (aoi 2026-12-04, cmt 1390060/1390061 —
+        # hiro ratifies post-wake): the detective's exercised flow is re-typed
+        # to a NON-slot-claiming probe (option (i) — carrier edit, premise
+        # edit withheld). The sanctioned detection mutation no longer claims
+        # the active slot (that hop is exactly the theft probe PLS-565's
+        # recovery-actor fence fences); it goes todo→blocked via the
+        # transactional create_blocker_task post-function, which satisfies
+        # the owned-blocker gate by materializing its own owned child before
+        # persisting. Assertions (proceed + dedup) intact; fence untouched.
+        cls.probe_transition = WorkflowTransition.objects.create(
+            workflow=cls.workflow, name='Raise Security Authz Probe',
+            from_status='todo', to_status='blocked',
+            post_functions=[
+                {
+                    'type': 'create_blocker_task',
+                    'team': 'security',
+                    'workflow': 'simple',
+                    'priority': 'high',
+                    'source': 'PLAT-13562',
+                },
+            ],
+        )
 
     def setUp(self):
         self.client = APIClient()
@@ -144,13 +166,15 @@ class OutOfTeamMutationDetectiveTests(_TransitionFixture):
 
     def test_service_level_cross_team_transition_raises_alert(self):
         """The route refuses cross-team seats (403 above); a DIRECT engine
-        call is the bypass face the detective must catch."""
+        call is the bypass face the detective must catch. Non-slot-claiming
+        probe per the interim ruling: the detection mutation commits to the
+        owned-blocked target and must proceed (fail-open detection)."""
         with mock.patch('tasks.tasks.send_alert_notification.delay'):
             WorkflowService.execute_transition(
-                self.item, 'in_progress', user=self.a_seat,
+                self.item, 'blocked', user=self.a_seat,
             )
         self.item.refresh_from_db()
-        self.assertEqual(self.item.status, 'in_progress', 'mutation committed (fail-open detection)')
+        self.assertEqual(self.item.status, 'blocked', 'mutation committed (fail-open detection)')
         alerts = self._detective_alerts()
         self.assertTrue(alerts.exists(), 'out-of-team mutation must raise the anomaly alert')
         alert = alerts.first()
@@ -158,12 +182,12 @@ class OutOfTeamMutationDetectiveTests(_TransitionFixture):
         self.assertEqual(alert.assignment_group, 'security')
         self.assertIn('a-seat@example.com', alert.description)
         self.assertEqual(alert.payload.get('old_status'), 'todo')
-        self.assertEqual(alert.payload.get('new_status'), 'in_progress')
+        self.assertEqual(alert.payload.get('new_status'), 'blocked')
 
     def test_same_team_service_transition_raises_no_alert(self):
         with mock.patch('tasks.tasks.send_alert_notification.delay'):
             WorkflowService.execute_transition(
-                self.item, 'in_progress', user=self.b_seat,
+                self.item, 'blocked', user=self.b_seat,
             )
         self.assertFalse(self._detective_alerts().exists())
 
@@ -179,16 +203,16 @@ class OutOfTeamMutationDetectiveTests(_TransitionFixture):
         staff = get_user_model().objects.create_user(
             username='op', email='op@example.com', password='x', is_staff=True)
         with mock.patch('tasks.tasks.send_alert_notification.delay'):
-            WorkflowService.execute_transition(self.item, 'in_progress', user=staff)
+            WorkflowService.execute_transition(self.item, 'blocked', user=staff)
         self.assertFalse(self._detective_alerts().exists())
 
     def test_alert_dedupes_per_item_and_actor(self):
         with mock.patch('tasks.tasks.send_alert_notification.delay'):
-            WorkflowService.execute_transition(self.item, 'in_progress', user=self.a_seat)
+            WorkflowService.execute_transition(self.item, 'blocked', user=self.a_seat)
             # Reopen via a same-team seat and repeat the bypass.
             self.item.status = 'todo'
             self.item.save(update_fields=['status'])
-            WorkflowService.execute_transition(self.item, 'in_progress', user=self.a_seat)
+            WorkflowService.execute_transition(self.item, 'blocked', user=self.a_seat)
         alerts = self._detective_alerts()
         self.assertEqual(
             alerts.count(), 1,
@@ -202,6 +226,6 @@ class OutOfTeamMutationDetectiveTests(_TransitionFixture):
                 AlertDeduplicationService, 'submit_alert',
                 side_effect=RuntimeError('dedupe down')), \
              mock.patch('tasks.tasks.send_alert_notification.delay'):
-            WorkflowService.execute_transition(self.item, 'in_progress', user=self.a_seat)
+            WorkflowService.execute_transition(self.item, 'blocked', user=self.a_seat)
         self.item.refresh_from_db()
-        self.assertEqual(self.item.status, 'in_progress')
+        self.assertEqual(self.item.status, 'blocked')
