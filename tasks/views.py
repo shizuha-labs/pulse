@@ -1513,9 +1513,31 @@ class DeploymentEventViewSet(viewsets.ModelViewSet):
     # provenance-verified path is a staff/operator authority. Each first-time
     # ingest appends one platform-rendered receipt so the ledger thread carries
     # closed provenance the gate can correlate — free-form text is never authority.
+    #
+    # PLAT-14368 (ichi vantage 2026-12-05): the staff-only gate is a latent gap
+    # for the typed CI service identity — the package-cache proof step
+    # authenticates with a correctly minted agent token (is_agent=True,
+    # enabled_services includes 'pulse') and was refused BY DESIGN (is_staff
+    # read verbatim from the JWT). Staff elevation for the CI identity would be
+    # an over-grant. Bounded relaxation: a TYPED SERVICE identity — agent-domain
+    # token with the explicit 'pulse' membership in enabled_services — may mint
+    # ledger rows. Fail-closed direction preserved: unrestricted
+    # (enabled_services=None) does NOT pass the service arm (the claim must be
+    # explicit), non-agent federated users with pulse access do NOT pass (the
+    # provenance authority stays agent-scoped), and staff/superuser semantics
+    # are unchanged. Liveness continues on _record_agent_heartbeat (PLS-494) —
+    # is_agent here is authorization typing only.
     def _ingest(self, request):
-        if not (request.user.is_staff or request.user.is_superuser):
-            raise PermissionDenied('DeploymentEvent ingestion is staff-only.')
+        user = request.user
+        agent_service_identity = (
+            bool(getattr(user, 'is_agent', False))
+            and 'pulse' in (getattr(user, 'enabled_services', None) or [])
+        )
+        if not (user.is_staff or user.is_superuser or agent_service_identity):
+            raise PermissionDenied(
+                'DeploymentEvent ingestion is staff-only or typed service '
+                '(agent token with pulse in enabled_services).'
+            )
         serializer = DeploymentEventIngestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         from .services.deployment_events import upsert_deployment_event
