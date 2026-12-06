@@ -75,8 +75,8 @@ class FocusRefusedCommentPreservedTests(APITestCase):
         )
 
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.root = self._item('owned blocker root', priority='urgent')
             self.descendant = self._item(
@@ -165,8 +165,8 @@ class FocusRefusedCommentPreservedTests(APITestCase):
             owned.assignee_id = operator.id
             owned.assignee_email = operator.email
             with patch(
-                'tasks.services.admin_service.admin_service.is_org_member',
-                return_value=True,
+                'tasks.services.admin_service.admin_service.check_org_membership_strict',
+                return_value={'is_member': True},
             ):
                 owned.save(update_fields=['assignee_id', 'assignee_email'])
 
@@ -235,8 +235,8 @@ class FocusRefusedCommentPreservedTests(APITestCase):
             owned.assignee_id = operator.id
             owned.assignee_email = operator.email
             with patch(
-                'tasks.services.admin_service.admin_service.is_org_member',
-                return_value=True,
+                'tasks.services.admin_service.admin_service.check_org_membership_strict',
+                return_value={'is_member': True},
             ):
                 owned.save(update_fields=['assignee_id', 'assignee_email'])
 
@@ -294,9 +294,10 @@ class FocusRefusedCommentPreservedTests(APITestCase):
         self.root.save(update_fields=['status'])
 
         # The same agent comments on an unrelated owned item.
+        # PLAT-14303: _item arms a guarded assignment write — strict contract.
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             unrelated = self._item(
                 'unrelated-owned-item', priority='normal',
@@ -323,9 +324,10 @@ class FocusRefusedCommentPreservedTests(APITestCase):
         self.root.status = 'in_progress'
         self.root.save(update_fields=['status'])
 
+        # PLAT-14303: _item arms a guarded assignment write — strict contract.
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             unrelated = self._item(
                 'unrelated-owned-work', status='open', priority='normal',
@@ -352,9 +354,10 @@ class FocusRefusedCommentPreservedTests(APITestCase):
         comment is still refused. This is the AC that must not regress.
         """
         self._assert_guard_armed()
+        # PLAT-14303: _item arms a guarded assignment write — strict contract.
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             unrelated = self._item(
                 'unrelated-owned-item', priority='normal',

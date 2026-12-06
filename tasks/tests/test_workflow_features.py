@@ -506,9 +506,12 @@ class AttachmentPrivateProjectPermissionTests(APITestCase):
         self.project = Project.objects.create(
             name='Private Attachments', key='PATT', org_id=1, access_level='private',
         )
+        # PLAT-14303: the assignment guard adjudicates on the authoritative
+        # strict face (check_org_membership_strict); mock THAT contract shape
+        # (dict for authoritative member) instead of the retired boolean face.
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item = Item.objects.create(
                 mode='task', title='Private attachment host', project=self.project,
@@ -595,8 +598,9 @@ class AttachmentPrivateProjectPermissionTests(APITestCase):
         self.item.assignee_id = new_assignee.id
         self.item.assignee_email = new_assignee.email
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            # PLAT-14303: mock the authoritative strict face (see setUp note).
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item.save(update_fields=['assignee_id', 'assignee_email'])
         detail_url = f'/api/attachments/{self.attachment.id}/'
@@ -761,8 +765,9 @@ class AttachmentPrivateProjectPermissionTests(APITestCase):
                 self.item.assignee_id = actor.id
                 self.item.assignee_email = self.assignee.email
                 with patch(
-                    'tasks.services.admin_service.admin_service.is_org_member',
-                    return_value=True,
+                    # PLAT-14303: mock the authoritative strict face (setUp note).
+                    'tasks.services.admin_service.admin_service.check_org_membership_strict',
+                    return_value={'is_member': True},
                 ):
                     self.item.save(update_fields=['assignee_id', 'assignee_email'])
                 self._auth(actor)
@@ -849,8 +854,9 @@ class AttachmentPrivateProjectPermissionTests(APITestCase):
         self.item.assignee_id = None
         self.item.assignee_email = 'alias@agents.shizuha.io'
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            # PLAT-14303: mock the authoritative strict face (see setUp note).
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item.save(update_fields=['assignee_id', 'assignee_email'])
         self._auth(alias_user)
@@ -869,8 +875,9 @@ class AttachmentPrivateProjectPermissionTests(APITestCase):
         self.item.assignee_id = new_assignee.id
         self.item.assignee_email = new_assignee.email
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            # PLAT-14303: mock the authoritative strict face (see setUp note).
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item.save(update_fields=['assignee_id', 'assignee_email'])
         detail_url = f'/api/attachments/{self.attachment.id}/'
@@ -1398,8 +1405,8 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
         # membership boundary. Keep the blocker fixture valid without making
         # the result depend on the Admin service's availability or cache state.
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item2.save()
         link = ItemLink.objects.create(
@@ -1423,8 +1430,8 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
         """PLS-498: removing one of two blockers leaves dependent blocked."""
         ItemLink.objects.all().delete()
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             for item in (self.item2, self.item3):
                 item.mode = 'task'
@@ -1457,8 +1464,10 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
         ItemLink.objects.all().delete()
         links = []
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            # PLAT-14303: guarded item saves adjudicate on the authoritative
+            # strict face (see setUp note in the attachment class).
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             for blocker in blockers:
                 blocker.mode = 'task'
@@ -1533,8 +1542,8 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
         (link,) = self._pls498_block_item1_by(self.item2)
         self.item2.status = 'done'
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item2.save()
         response = self.client.delete(
@@ -1614,8 +1623,8 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
         self.item2.assignee_id = blocker_only.id
         self.item2.assignee_email = blocker_only.email
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item2.save()
         link = ItemLink.objects.create(
@@ -1631,8 +1640,8 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
         self.item1.save()
         self.client.force_authenticate(blocker_only)
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             response = self.client.delete(
                 f'/api/items/{self.item2.id}/links/{link.id}/')
@@ -1662,8 +1671,8 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
         self.item2.assignee_id = self.user.id
         self.item2.assignee_email = self.user.email
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item1.save()
             self.item2.save()
@@ -1683,8 +1692,8 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
                     'status': 'in_progress', 'had_active_blocker': True}}
             self.item1.status = 'blocked'
             with patch(
-                'tasks.services.admin_service.admin_service.is_org_member',
-                return_value=True,
+                'tasks.services.admin_service.admin_service.check_org_membership_strict',
+                return_value={'is_member': True},
             ):
                 self.item1.save()
             return edge
@@ -1714,6 +1723,11 @@ class ItemLinkAPITests(AuthenticatedAPITestCase):
             # the authorization being tested. Both principals are org members;
             # only the dependent owner is an item participant.
             return_value=True,
+        ), patch(
+            # PLAT-14303: arm_edge persists a guarded assignment — the Item.save
+            # fence adjudicates on the strict face; cover both contracts.
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             edge = arm_edge()
             with patch.object(
@@ -1820,8 +1834,8 @@ class DeleteLinkConcurrencyTests(TransactionTestCase):
         )
         project = Project.objects.create(name='CC Project', key='CC', org_id=1)
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             dependent = Item.objects.create(
                 mode='task',

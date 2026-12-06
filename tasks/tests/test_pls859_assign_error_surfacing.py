@@ -72,7 +72,8 @@ class AssignValidationDetailAPITests(TestCase):
 
     @patch('tasks.services.admin_service.admin_service.get_organization',
            side_effect=lambda org_id: {'id': int(org_id), 'slug': 'shizuha'})
-    @patch('tasks.services.admin_service.admin_service.is_org_member', return_value=True)
+    # PLAT-14303: guarded assign flow adjudicates on the strict face.
+    @patch('tasks.services.admin_service.admin_service.check_org_membership_strict', return_value={'is_member': True})
     @patch('tasks.user_service.user_service.resolve_user_info')
     @patch.object(Item, 'save', autospec=True)
     def test_direct_assign_validation_failure_names_field_in_detail(
@@ -124,7 +125,8 @@ class AssignValidationDetailAPITests(TestCase):
 
     @patch('tasks.services.admin_service.admin_service.get_organization',
            side_effect=lambda org_id: {'id': int(org_id), 'slug': 'shizuha'})
-    @patch('tasks.services.admin_service.admin_service.is_org_member', return_value=True)
+    # PLAT-14303: guarded assign flow adjudicates on the strict face.
+    @patch('tasks.services.admin_service.admin_service.check_org_membership_strict', return_value={'is_member': True})
     @patch('tasks.services.workflow_service.WorkflowService._resolve_team_assignee')
     @patch('tasks.services.workflow_service.WorkflowService.assignment_org_mismatch',
            return_value=(False, 'shizuha', 'shizuha'))

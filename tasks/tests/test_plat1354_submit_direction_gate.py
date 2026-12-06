@@ -166,8 +166,8 @@ class SubmitRequiresCurrentDirectionTests(TestCase):
             is_active=True,
         )
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             item = _item(head_at=head_at, project=project)
         _comment(item, 'lead@shizuha.com', 'Lead ruling: update the proof.', head_at + timedelta(minutes=1))
