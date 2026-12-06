@@ -237,7 +237,7 @@ class FederatedUser:
     """
     def __init__(self, user_id, email=None, username=None, first_name=None, last_name=None,
                  date_joined=None, is_staff=False, is_superuser=False, enabled_services=None,
-                 organization_memberships=None):
+                 organization_memberships=None, is_agent=False):
         from django.utils import timezone
         self.id = user_id
         self.pk = user_id
@@ -252,6 +252,11 @@ class FederatedUser:
         self.is_anonymous = False
         self.is_staff = is_staff
         self.is_superuser = is_superuser
+        # Best-effort JWT ``is_agent`` claim (PLAT-14368): agent-domain service
+        # identities carry it True on their minted tokens. Used only for typed
+        # service-scoped authorization surfaces, never for liveness (that stays
+        # on _record_agent_heartbeat — PLS-494).
+        self.is_agent = is_agent
         # None = unrestricted (staff/superuser), [] = no services, [...] = specific services
         self.enabled_services = enabled_services
         # Tenant-scoped RBAC claim: {org_id_int: role_str}.
@@ -598,6 +603,7 @@ class ShizuhaJWTAuthentication(JWTAuthentication):
                     is_superuser=is_superuser,
                     enabled_services=enabled_services,
                     organization_memberships=org_memberships,
+                    is_agent=True,
                 )
 
             # CRITICAL: shizuha-id user_ids (1, 2, 3…) collide with local
