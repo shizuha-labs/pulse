@@ -779,4 +779,145 @@ __all__ = [
     'origin_surface',
     'TRANSITION_TO_DISPOSITION',
     'canonical_payload_hash',
+    'LIVE_PROBE_RECEIPT_SCOPE',
+    'LIVE_PROBE_RECEIPT_REQUIRED_CAPABILITIES',
+    'ensure_live_probe_receipt_child',
 ]
+
+
+# ---------------------------------------------------------------------------
+# PLS-1275: scoped deploy-verify live-probe receipt child
+# ---------------------------------------------------------------------------
+# The PLS-675 deploy-verify close gate demands a QA-team-issued typed
+# ``receipt.live_probe_passed`` for ``acceptance_mode=live`` items. The defect
+# class root-caused on PLAT-8780 (PLAT-6008 / ORIG-270 / PLS-778): responders
+# satisfied that demand by reassigning the WHOLE parent item to team ``qa`` —
+# but the verification the receipt certifies requires ``kubeconfig``, which no
+# QA seat holds, so the parent stranded group-queued on qa for 161h+ while the
+# owning lane lost the item.
+#
+# The fix: the receipt leg is carried by a SCOPED ``task.focused_qa`` child
+# filed to qa (this machinery), the parent stays on its owning lane, and the
+# close gate consumes the child's receipt (see
+# ``WorkflowService._focused_qa_child_has_live_probe``).
+
+LIVE_PROBE_RECEIPT_SCOPE = 'deploy_verify_live_probe'
+# The live-probe verification class probes the running cluster (rollout /
+# health checks) — the capability the QA receipt certifies. Declared on the
+# child so the capability-aware fail-loud check has a typed requirement
+# vector instead of prose.
+LIVE_PROBE_RECEIPT_REQUIRED_CAPABILITIES = ('kubeconfig',)
+
+_NON_RECEIPT_TERMINAL_STATUSES = frozenset({
+    'completed', 'done', 'closed', 'cancelled', 'canceled', 'resolved',
+    'rejected', 'duplicate', 'wont_fix', 'failed', 'expired', 'deferred',
+})
+
+
+def _non_terminal_receipt_children(item: Item):
+    """Existing non-terminal live-probe receipt children bound to ``item``."""
+    return (
+        Item.objects.filter(
+            item_type='task.focused_qa',
+            metadata__focused_qa_origin_item_id=str(item.pk),
+            metadata__receipt_scope=LIVE_PROBE_RECEIPT_SCOPE,
+        )
+        .exclude(status__in=_NON_RECEIPT_TERMINAL_STATUSES)
+        .order_by('-created_at')
+    )
+
+
+def ensure_live_probe_receipt_child(item: Item, deploy_event) -> tuple:
+    """Idempotently spawn the scoped focused-QA receipt child for ``item``.
+
+    Returns ``(child_item, created)``. Re-invocation with the same parent +
+    deployment event returns the existing non-terminal child (exact replay);
+    a terminal child is never resurrected — a new generation is spawned only
+    when the gate next evaluates the leg as missing.
+
+    The child carries ONLY the receipt scope: it names the parent, the exact
+    correlated DeploymentEvent, and the typed receipt contract. It never
+    reassigns or reteams the parent.
+    """
+    existing = _non_terminal_receipt_children(item).first()
+    if existing is not None:
+        return existing, False
+
+    from tasks.services.focused_qa import _focused_qa_workflow_name
+
+    parent_key = getattr(item, 'item_key', None) or str(item.pk)
+    event_desc = ''
+    if deploy_event is not None:
+        event_desc = (
+            f'\nDeploymentEvent: id={deploy_event.pk} repo={deploy_event.repo} '
+            f'sha={str(deploy_event.commit_sha or "")[:12]} '
+            f'env={deploy_event.environment} state={deploy_event.state}'
+        )
+    caps = ', '.join(f'`{c}`' for c in LIVE_PROBE_RECEIPT_REQUIRED_CAPABILITIES)
+    # Atomic: the generation row's select_for_update requires a transaction
+    # (HLD §4.1 lock order), and child + link + generation commit together.
+    with transaction.atomic():
+        child = Item.objects.create(
+            project=item.project,
+            item_key=item.project.get_next_item_key() if item.project else None,
+            mode='task',
+            item_type='task.focused_qa',
+            title=f'Live-probe receipt for {parent_key} close gate (PLS-675)'[:400],
+            description=(
+                f'Scoped QA-receipt leg for the PLS-675 deploy-verify close gate on '
+                f'**{parent_key}** — {item.title}.\n\n'
+                f'The parent stays on its owning lane; this child carries ONLY the '
+                f'QA-team-issued `receipt.live_probe_passed` scope bound to the '
+                f'correlated production deployment.{event_desc}\n\n'
+                f'Required capabilities: {caps}. If no QA seat holds them, the '
+                f'gate fails loud (unsatisfiable requirement) — do NOT reassign '
+                f'the parent to qa; use a role-gated durable waiver instead.'
+            ),
+            source='focused-qa-automation',
+            source_id=str(item.pk),
+            status='pending',
+            priority='high',
+            assignment_group='qa',
+            workflow_name=_focused_qa_workflow_name(),
+            created_by_id=0,
+            created_by_email='qa-automation@shizuha.com',
+            labels={'source': 'focused-qa', 'risk_label': 'requires-live-qa'},
+            tags='focused-qa',
+            metadata={
+                'focused_qa_origin_item_id': str(item.pk),
+                'receipt_scope': LIVE_PROBE_RECEIPT_SCOPE,
+                'deployment_event_id': str(deploy_event.pk) if deploy_event else None,
+                'required_capabilities': list(LIVE_PROBE_RECEIPT_REQUIRED_CAPABILITIES),
+            },
+        )
+        ItemLink.objects.create(
+            source_item=child,
+            target_item=item,
+            link_type='relates_to',
+            created_by_id=0,
+            created_by_email='qa-automation@shizuha.com',
+        )
+        # Register the generation row for replay/idempotency audit (HLD §2.1
+        # machinery) without creating a second task.
+        find_or_create_generation(
+            generation_key=(
+                f'deploy-verify-receipt:{item.pk}:'
+                f'{deploy_event.pk if deploy_event else "none"}'
+            ),
+            focused_qa_task=child,
+            originating_task=item,
+            organization=str(item.project.org_id) if (item.project and item.project.org_id) else '',
+            environment='live',
+            observed_deployment_event=deploy_event,
+            observed_build=(deploy_event.commit_sha if deploy_event else ''),
+            trigger_identity='pls-1275-deploy-verify-close-gate',
+            owning_project=item.project,
+            origin_surface_schema='task-root.v1',
+            origin_surface_key=f'task-root.v1:{item.pk}',
+            metadata={
+                'generator': 'deploy-verify-receipt-child.v1',
+                'receipt_scope': LIVE_PROBE_RECEIPT_SCOPE,
+            },
+            create_task=False,
+        )
+    return child, True

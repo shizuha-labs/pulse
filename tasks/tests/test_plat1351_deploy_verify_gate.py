@@ -4333,3 +4333,226 @@ class PLAT8967MergeReviewGateTests(TestCase):
                 item=item, origin_event='merge_gate.empty_review_refused',
             ).exists()
         )
+
+
+
+
+
+# ── PLS-1275: scoped focused-QA receipt child for the live-probe leg ──────────
+# Defect class (PLAT-8780): the QA-team-issued receipt.live_probe_passed demand
+# was satisfied by reassigning the WHOLE parent to qa — which no QA seat can
+# service (kubeconfig) — stranding urgent items group-queued for 161h+.
+
+
+class PLS1275ScopedReceiptChildTests(TestCase):
+    def setUp(self):
+        self.project = Project.objects.create(
+            name='Platform', key='PLAT', org_id=1,
+            access_level='private', is_active=True,
+        )
+        self._next_item_number = 9000
+        patcher = mock.patch(
+            'tasks.liveness.record_heartbeat', return_value=1700000000.0,
+        )
+        self.record_heartbeat = patcher.start()
+        self.addCleanup(patcher.stop)
+        self._redis = _DictRedis()
+        redis_patcher = mock.patch(
+            'tasks.liveness._redis_client', return_value=self._redis,
+        )
+        redis_patcher.start()
+        self.addCleanup(redis_patcher.stop)
+        # PLS-539: Item.save() validates a CO-SUPPLIED assignment_group against
+        # the exact (org, team) roster — seed the fixture assignee so the test
+        # does not depend on fleet roster data or cache warmth.
+        TeamRoster.objects.update_or_create(
+            organization_id=1, team_name='devops',
+            defaults={
+                'organization_slug': 'shizuha',
+                'tiers': [['author@shizuha.com']],
+                'is_active': True,
+            },
+        )
+        WorkflowService._invalidate_team_roster_caches()
+
+    def _item(self, *, acceptance_mode='live', assignment_group='devops',
+              assignee_email='author@shizuha.com'):
+        self._next_item_number += 1
+        return Item.objects.create(
+            project=self.project,
+            item_key=f'PLAT-{self._next_item_number}',
+            title='[BUG] live close strands on qa',
+            description='Deploy-governed fix, merged, deployed.',
+            labels=[],
+            tags='',
+            status='awaiting_deploy',
+            workflow_name='autonomous-bug',
+            item_type='task',
+            acceptance_mode=acceptance_mode,
+            assignment_group=assignment_group,
+            assignee_email=assignee_email,
+            created_by_id=1,
+            created_by_email='author@shizuha.com',
+            metadata={'pull_requests': [{
+                'url': f'https://origin.shizuha.com/{REPO}/pulls/1',
+                'repo': REPO,
+                'number': 1,
+                'status': 'merged',
+                'merged_at': '2026-09-01T00:00:00Z',
+                'head_sha': MERGED_SHA,
+            }]},
+        )
+
+    def _deploy_event(self, item):
+        return DeploymentEvent.objects.create(
+            idempotency_key=f'k-{item.item_key}-production-smoke_passed-{MERGED_SHA[:12]}',
+            project=self.project,
+            repo=REPO,
+            commit_sha=MERGED_SHA,
+            service='x',
+            environment='production',
+            state='smoke_passed',
+            smoke_result='passed',
+            image='registry.example/x:abc',
+            image_digest='',
+            image_tag='',
+            source_task_keys=[item.item_key],
+            metadata={'replicas_ready': True},
+        )
+
+    def _receipt_children(self, item):
+        from tasks.services.focused_qa_disposition import (
+            _non_terminal_receipt_children,
+        )
+        return list(_non_terminal_receipt_children(item))
+
+    def _mint_child_receipt(self, child, ev):
+        """Mint a valid typed live-probe receipt ON the scoped child."""
+        from tasks.services.mechanical_comments import MechanicalCommentFactory
+        payload = {
+            'item_key': child.item_key,
+            'result': 'passed',
+            'issuer_email': 'qa-lead@shizuha.com',
+            'issuer_team': 'qa',
+            'issued_at': '2026-09-17T00:00:00Z',
+            'evidence': 'GET /health 200 from live seat',
+            'deployment_event_id': str(ev.pk),
+            'deployment_repo': REPO,
+            'deployment_commit_sha': MERGED_SHA,
+            'deployment_image': 'registry.example/x:abc',
+            'deployment_image_digest': '',
+            'deployment_image_tag': '',
+            'deployment_replicas_ready': True,
+            'deployment_converged_at': '2026-09-17T00:00:00Z',
+        }
+        with mock.patch.object(
+            WorkflowService, '_is_team_member', return_value=True,
+        ):
+            return MechanicalCommentFactory.create(
+                item=child,
+                origin_kind='WORKFLOW_LIFECYCLE',
+                origin_event='receipt.live_probe_passed',
+                template_version=1,
+                structured_payload=payload,
+                origin_event_id=f'pls1275-child-receipt-{child.item_key}',
+                causal_actor=type(
+                    'Actor', (), {'id': 7, 'email': 'qa-lead@shizuha.com'},
+                )(),
+            )
+
+    def test_receipt_leg_spawns_scoped_child_and_parent_lane_unchanged(self):
+        item = self._item()
+        self._deploy_event(item)
+        with mock.patch.object(
+            WorkflowService, '_is_agent_available_for_assignment',
+            return_value=False,
+        ):
+            with self.assertRaises(WorkflowValidationError) as ctx:
+                WorkflowService._validate_deploy_verify_gate(item, 'done')
+        self.assertIn('missing_live_probe_or_qa', str(ctx.exception))
+        children = self._receipt_children(item)
+        self.assertEqual(len(children), 1)
+        child = children[0]
+        self.assertEqual(child.item_type, 'task.focused_qa')
+        self.assertEqual(child.assignment_group, 'qa')
+        self.assertEqual(
+            child.metadata.get('focused_qa_origin_item_id'), str(item.pk),
+        )
+        self.assertEqual(
+            child.metadata.get('receipt_scope'), 'deploy_verify_live_probe',
+        )
+        # THE invariant: the parent never moved to qa.
+        item.refresh_from_db()
+        self.assertEqual(item.assignment_group, 'devops')
+        self.assertEqual(item.assignee_email, 'author@shizuha.com')
+        self.assertEqual(item.status, 'awaiting_deploy')
+
+    def test_receipt_child_spawn_is_idempotent(self):
+        item = self._item()
+        ev = self._deploy_event(item)
+        # First evaluation: leg missing -> refusal AND spawns the scoped child.
+        with mock.patch.object(
+            WorkflowService, '_is_agent_available_for_assignment',
+            return_value=False,
+        ):
+            with self.assertRaises(WorkflowValidationError):
+                WorkflowService._validate_deploy_verify_gate(item, 'done')
+        # Second evaluation: reuses the existing child (no second spawn).
+        with mock.patch.object(
+            WorkflowService, '_is_agent_available_for_assignment',
+            return_value=False,
+        ):
+            with self.assertRaises(WorkflowValidationError):
+                WorkflowService._validate_deploy_verify_gate(item, 'done')
+        self.assertEqual(len(self._receipt_children(item)), 1)
+
+    def test_child_receipt_satisfies_parent_live_leg(self):
+        item = self._item()
+        ev = self._deploy_event(item)
+        with mock.patch.object(
+            WorkflowService, '_is_agent_available_for_assignment',
+            return_value=False,
+        ):
+            with self.assertRaises(WorkflowValidationError):
+                WorkflowService._validate_deploy_verify_gate(item, 'done')
+        children = self._receipt_children(item)
+        self.assertEqual(len(children), 1)
+        self._mint_child_receipt(children[0], ev)
+        # The gate consumes the child's receipt: close now passes.
+        WorkflowService._validate_deploy_verify_gate(item, 'done')
+
+    def test_capability_gap_fails_loud_in_refusal_text(self):
+        item = self._item()
+        self._deploy_event(item)
+        # A live QA candidate exists but holds none of the required
+        # capabilities (the PLAT-8780 reality: QA seats lack kubeconfig).
+        with mock.patch.object(
+            WorkflowService, '_is_agent_available_for_assignment',
+            return_value=True,
+        ), mock.patch(
+            'tasks.services.routing_authority.'
+            'routing_candidate_snapshot_for_item',
+            return_value={
+                'source': 'team_roster_compat',
+                'candidates': [{'email': 'qa-lead@shizuha.com'}],
+                'tiers': [['qa-lead@shizuha.com']],
+            },
+        ), mock.patch.object(
+            WorkflowService, '_seat_satisfies_required_capability',
+            return_value=False,
+        ):
+            with self.assertRaises(WorkflowValidationError) as ctx:
+                WorkflowService._validate_deploy_verify_gate(item, 'done')
+        msg = str(ctx.exception)
+        self.assertIn('UNSATISFIABLE', msg)
+        self.assertIn('kubeconfig', msg)
+        self.assertIn('Do NOT reassign this item to qa', msg)
+
+    def test_no_correlated_deploy_spawns_no_child(self):
+        item = self._item()
+        # No DeploymentEvent at all: the correlation classes are missing and
+        # there is nothing to bind a receipt to — no child is spawned.
+        with self.assertRaises(WorkflowValidationError) as ctx:
+            WorkflowService._validate_deploy_verify_gate(item, 'done')
+        self.assertNotIn('missing_live_probe_or_qa', str(ctx.exception))
+        self.assertEqual(self._receipt_children(item), [])
