@@ -209,8 +209,8 @@ class SubstrateAuthorizingWriteSignalTests(TestCase):
         # exercises the substrate-fence authorizing-write signal cleanly.
         with mock.patch('tasks.services.admin_service.admin_service.get_organization',
                         side_effect=lambda o: {'id': 1, 'slug': 'shizuha'} if o == 1 else None), \
-             mock.patch('tasks.services.admin_service.admin_service.is_org_member',
-                        return_value=True):
+             mock.patch('tasks.services.admin_service.admin_service.check_org_membership_strict',
+                        return_value={'is_member': True}):
             self.item.assignee_email = 'dev@shizuha.com'
             self.item.save()
         self.item.refresh_from_db()

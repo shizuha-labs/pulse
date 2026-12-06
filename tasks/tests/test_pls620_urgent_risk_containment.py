@@ -530,8 +530,8 @@ class PLS620UrgentRiskContainmentTests(TestCase):
             'tasks.services.admin_service.admin_service.get_organization',
             return_value={'id': 1, 'slug': 'shizuha'},
         ), mock.patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ), mock.patch.object(
             WorkflowService, '_notify_routability_hold', return_value=True,
         ) as notify, mock.patch('tasks.user_service.user_service', _FakeUserService()):

@@ -126,7 +126,8 @@ class PLAT1089AssignmentGroupResolverTests(APITestCase):
         self.assertFalse(hasattr(WorkflowService, '_junior_cache'))
 
     @patch('tasks.services.workflow_service.WorkflowService._is_agent_available_for_assignment', return_value=True)
-    @patch('tasks.services.admin_service.admin_service.is_org_member', return_value=True)
+    # PLAT-14303: guarded assign flow adjudicates on the strict face.
+    @patch('tasks.services.admin_service.admin_service.check_org_membership_strict', return_value={'is_member': True})
     @patch('tasks.services.admin_service.admin_service.get_org_members', return_value=[])
     def test_assignment_group_route_uses_current_roster_not_stale_cache_and_reports_assignee(
         self, _members, _is_member, _avail,
@@ -171,7 +172,8 @@ class PLAT1089AssignmentGroupResolverTests(APITestCase):
         self.assertFalse(resp.data['queued_at_capacity'])
 
     @patch('tasks.services.workflow_service.WorkflowService._is_agent_available_for_assignment', return_value=True)
-    @patch('tasks.services.admin_service.admin_service.is_org_member', return_value=True)
+    # PLAT-14303: guarded assign flow adjudicates on the strict face.
+    @patch('tasks.services.admin_service.admin_service.check_org_membership_strict', return_value={'is_member': True})
     @patch('tasks.services.admin_service.admin_service.get_org_members', return_value=[])
     def test_team_assignment_ignores_client_sent_lead_email_without_direct_reason(
         self, _members, _is_member, _avail,

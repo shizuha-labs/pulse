@@ -102,11 +102,13 @@ class PLS539DirectHandoffCrossingTests(APITestCase):
         return item, target
 
     def _patch(self, item, body):
+        # PLAT-14303: the PATCH crossing persists a guarded assignment —
+        # the Item.save fence adjudicates on the strict face.
         self.client.force_authenticate(self.actor)
         with patch('tasks.services.admin_service.admin_service.get_organization',
                    side_effect=self._orgmap), \
-             patch('tasks.services.admin_service.admin_service.is_org_member',
-                   return_value=True):
+             patch('tasks.services.admin_service.admin_service.check_org_membership_strict',
+                   return_value={'is_member': True}):
             return self.client.patch(f'/api/items/{item.id}/', body, format='json')
 
     def _assert_crosses(self, item, target):

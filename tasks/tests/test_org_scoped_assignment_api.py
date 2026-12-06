@@ -594,8 +594,10 @@ class AssignmentAuthorizationSeparationTests(TestCase):
         side_effect=_organization,
     )
     @patch(
-        'tasks.services.admin_service.admin_service.is_org_member',
-        return_value=True,
+        # PLAT-14303: the assign API is the PLAT-4213 guarded path — it
+        # adjudicates on the authoritative strict face, so mock THAT contract.
+        'tasks.services.admin_service.admin_service.check_org_membership_strict',
+        return_value={'is_member': True},
     )
     @patch('tasks.user_service.user_service.resolve_user_info')
     @patch('tasks.user_service.user_service.get_user_by_id')

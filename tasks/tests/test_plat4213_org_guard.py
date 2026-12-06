@@ -2559,3 +2559,62 @@ class PLS539CrossEntrypointDirectHandoffTests(APITestCase):
             # create back, so no partial item is persisted.
             self.assertEqual(Item.objects.count(), before,
                              'create not rolled back on audit failure')
+
+
+class PLAT14303OrgMembershipUnresolvedTests(TestCase):
+    """PLAT-14303/PLAT-14304 (PLA-14299 prevention): the assignment guard's
+    org-membership read is authorization-relevant. A transient admin blip must
+    NOT compose a definitive 'not-in-task-org' verdict (the 12487/12566
+    Routability-Hold cycle). Bounded retries end in the OPEN
+    'org-membership-unresolved' sentinel; authoritative answers are unchanged."""
+
+    def setUp(self):
+        self.proj = Project.objects.create(
+            name='BKCUR', key='BKCUR', org_id=2, access_level='open')
+        self.item = Item(project=self.proj, status='in_review', assignment_group='')
+        self._orgmap = {2: {'id': 2, 'slug': 'shizuha-digital'}}
+
+    def test_admin_unavailable_denies_open_after_bounded_retries(self):
+        from tasks.services.admin_service import AdminServiceUnavailable
+        calls = {'n': 0}
+
+        def _raise(*a, **kw):
+            calls['n'] += 1
+            raise AdminServiceUnavailable('admin timeout: GET /organizations/2/members/335/')
+
+        with patch('tasks.services.admin_service.admin_service.get_organization',
+                   side_effect=self._orgmap), \
+             patch('tasks.services.admin_service.admin_service.check_org_membership_strict',
+                   side_effect=_raise), \
+             patch('time.sleep'):
+            mismatch, roster_org, task_org = WorkflowService.assignment_org_mismatch(
+                self.item, 'operator@example.test', None, user_id='335')
+        self.assertTrue(mismatch, 'fail-closed: unresolved membership denies the assignment')
+        self.assertEqual(roster_org, 'org-membership-unresolved')
+        self.assertEqual(calls['n'], 3, 'bounded retry: exactly 3 strict attempts')
+        render = WorkflowService.assignment_denial_reason(
+            'operator@example.test', roster_org, task_org)
+        self.assertIn('NOT a definitive not-member verdict', render)
+        self.assertIn('shizuha-admin recovers', render)
+
+    def test_authoritative_not_member_verdict_unchanged(self):
+        with patch('tasks.services.admin_service.admin_service.get_organization',
+                   side_effect=self._orgmap), \
+             patch('tasks.services.admin_service.admin_service.check_org_membership_strict',
+                   return_value=None) as strict:
+            mismatch, roster_org, task_org = WorkflowService.assignment_org_mismatch(
+                self.item, 'operator@example.test', None, user_id='335')
+        self.assertTrue(mismatch)
+        self.assertEqual(roster_org, 'not-in-task-org')
+        self.assertEqual(strict.call_count, 1, 'authoritative negative: no retry')
+
+    def test_authoritative_member_allowed(self):
+        with patch('tasks.services.admin_service.admin_service.get_organization',
+                   side_effect=self._orgmap), \
+             patch('tasks.services.admin_service.admin_service.check_org_membership_strict',
+                   return_value={'is_member': True}) as strict:
+            mismatch, roster_org, task_org = WorkflowService.assignment_org_mismatch(
+                self.item, 'operator@example.test', None, user_id='335')
+        self.assertFalse(mismatch)
+        self.assertEqual(roster_org, 'shizuha-digital')
+        self.assertEqual(strict.call_count, 1)

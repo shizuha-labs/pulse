@@ -261,8 +261,8 @@ class ItemOrganizationIsolationDatabaseTests(TransactionTestCase):
             role='member',
         )
         with mock.patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             item = Item.objects.create(
                 project=self.org_one,

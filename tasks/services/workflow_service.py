@@ -10831,75 +10831,6 @@ class WorkflowService:
         )
         return True
 
-    @staticmethod
-    def _user_in_org(user_id, user_email, org_id) -> bool:
-        """Check whether a user is an active member of an organization.
-
-        Calls shizuha-admin's internal membership-check endpoint:
-            GET /api/internal/organizations/<org_id>/members/<user_id>/?email=<email>
-
-        Cached for 5 minutes per (org_id, user_id|email). Negative cache
-        for 30s on errors / lookups that miss, so we don't hammer admin.
-        Falls back to False on errors — the caller will deny the
-        transition, which is the safe default.
-        """
-        if not org_id or (not user_id and not user_email):
-            return False
-
-        import time
-        norm_uid = int(user_id) if user_id else 0
-        norm_email = (user_email or '').lower()
-        cache_key = (int(org_id), norm_uid, norm_email)
-
-        cache = getattr(WorkflowService, '_org_member_cache', None)
-        if cache is None:
-            WorkflowService._org_member_cache = {}
-            cache = WorkflowService._org_member_cache
-        cache_ttl = getattr(WorkflowService, '_org_member_cache_ttl', None)
-        if cache_ttl is None:
-            WorkflowService._org_member_cache_ttl = {}
-            cache_ttl = WorkflowService._org_member_cache_ttl
-
-        now = time.time()
-        if cache_key in cache_ttl and cache_ttl[cache_key] > now:
-            return cache[cache_key]
-
-        try:
-            import requests
-            from django.conf import settings
-            admin_url = getattr(
-                settings, 'SHIZUHA_ADMIN_API_URL',
-                'http://shizuha-admin:8003/api',
-            ).rstrip('/')
-            # Endpoint requires a numeric user_id in the URL path. If the
-            # caller only has an email we still pass it as a query arg so
-            # the server can match by email (the existing view supports
-            # this — it ORs user_id and email).
-            url_user_id = norm_uid if norm_uid else 0
-            params = {}
-            if user_email:
-                params['email'] = user_email
-            resp = requests.get(
-                f'{admin_url}/internal/organizations/{int(org_id)}/members/{url_user_id}/',
-                params=params,
-                timeout=3,
-            )
-            if resp.ok:
-                data = resp.json()
-                is_member = bool(data.get('is_member'))
-                cache[cache_key] = is_member
-                cache_ttl[cache_key] = now + 300  # 5 min on success
-                return is_member
-        except Exception as e:
-            logger.debug(
-                "org-membership lookup failed for org_id=%s user_id=%s email=%s: %s",
-                org_id, user_id, user_email, e,
-            )
-        # Negative cache (short) to avoid hammering admin during outages
-        cache[cache_key] = False
-        cache_ttl[cache_key] = now + 30
-        return False
-
     # =========================================================================
     # Validators (structured rules)
     # =========================================================================
@@ -26708,23 +26639,60 @@ class WorkflowService:
                 # fallback for agents (fixing the first-match roster bug WITHOUT
                 # narrowing legitimate task-org membership).
 
-            from .admin_service import admin_service
-            if user_id and str(user_id).isdigit():
-                is_org_member = admin_service.is_org_member(
-                    int(user_id), getattr(project, 'org_id', None), email,
-                )
-            else:
-                members = admin_service.get_org_members(
-                    getattr(project, 'org_id', None),
-                ) or []
-                aliases = cls._agent_email_aliases(email)
-                is_org_member = any(
-                    aliases & cls._agent_email_aliases(
-                        member.get('user_email') or member.get('email') or ''
+            from .admin_service import admin_service, AdminServiceUnavailable
+            # PLAT-14303/PLAT-14304 (PLA-14299 prevention): org-membership is an
+            # authorization-relevant read. The non-strict variant degrades every
+            # admin failure (timeout, transport blip, 5xx) to False, which this
+            # guard then renders as a DEFINITIVE 'not-in-task-org' denial — a
+            # transient admin blip becomes a composed not-member answer and mints
+            # Routability Holds on pipeline-minted findings (PLAT-12487/12566
+            # cycle). Adjudicate on the strict variant (raises
+            # AdminServiceUnavailable on every unknown state, PLS-728), retry
+            # boundedly, and fail closed with a DISTINCT sentinel so the hold's
+            # reason class stays open/retryable instead of terminal-closing a
+            # not-member verdict that was never authoritative.
+            import time as _time
+            is_org_member = None
+            _attempts = 0
+            while True:
+                try:
+                    if user_id and str(user_id).isdigit():
+                        # Strict: authoritative member -> dict; authoritative
+                        # not-member -> None; admin unknown -> raises.
+                        is_org_member = admin_service.check_org_membership_strict(
+                            int(user_id), getattr(project, 'org_id', None), email,
+                        ) is not None
+                    else:
+                        members = admin_service.get_org_members(
+                            getattr(project, 'org_id', None),
+                        ) or []
+                        aliases = cls._agent_email_aliases(email)
+                        is_org_member = any(
+                            aliases & cls._agent_email_aliases(
+                                member.get('user_email') or member.get('email') or ''
+                            )
+                            for member in members
+                            if isinstance(member, dict)
+                        )
+                    break
+                except AdminServiceUnavailable as exc:
+                    _attempts += 1
+                    logger.warning(
+                        'PLAT-14303 org-membership unresolved (attempt %s) for item %s user %s: %s',
+                        _attempts, getattr(item, 'item_key', getattr(item, 'pk', None)),
+                        user_id or email, exc,
                     )
-                    for member in members
-                    if isinstance(member, dict)
-                )
+                    if _attempts >= 3:
+                        # Fail closed, but truthfully: unknown ≠ authoritative
+                        # negative. Distinct sentinel renders an actionable,
+                        # retryable datum instead of a composed not-member
+                        # strand; gated work holds with the reason class OPEN.
+                        return (
+                            True,
+                            'org-membership-unresolved',
+                            task_org or 'unresolved',
+                        )
+                    _time.sleep(0.5 * _attempts)
             return (
                 not is_org_member,
                 task_org if is_org_member else 'not-in-task-org',
@@ -26745,7 +26713,8 @@ class WorkflowService:
     # PLS-539 (invariant I4): honest guard-denial rendering. assignment_org_mismatch
     # encodes distinct denial modes in the (roster_org, task_org) tuple — including
     # sentinels ('not-in-team', 'not-in-task-org', 'unresolved', 'routing-authority',
-    # 'guard-error') and the SAME-ORG team-membership case where both strings are the
+    # 'guard-error', 'org-membership-unresolved') and the SAME-ORG team-membership
+    # case where both strings are the
     # task org. The old callers rendered every denial as "serves org X but task belongs
     # to org Y", which for a same-org team-membership denial printed the misleading
     # "serves org 'shizuha' but task belongs to org 'shizuha'". Describe each mode truthfully.
@@ -26755,6 +26724,15 @@ class WorkflowService:
         'not-in-task-org': 'the assignee is not a member of the task organization',
         'routing-authority': 'the target team requires a reviewed routing-authority receipt',
         'guard-error': 'the assignment guard failed closed on an internal error',
+        # PLAT-14303: fail-closed render for the three-valued org-membership
+        # lookup. Unknown ≠ authoritative negative: the denial names the
+        # unresolved state and the retry path instead of serving a composed
+        # not-member verdict that strands gated work (PLAT-12487/12566).
+        'org-membership-unresolved': (
+            'org membership could not be resolved (shizuha-admin unavailable '
+            'after bounded retries) — this is NOT a definitive not-member '
+            'verdict; retry the assignment once shizuha-admin recovers'
+        ),
     }
 
     @classmethod

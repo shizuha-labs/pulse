@@ -92,10 +92,15 @@ class PLAT257ParticipantCommentTests(APITestCase):
 
     def test_participant_email_match_is_case_insensitive(self):
         # Stored assignee_email differs only in case from the token email.
-        item = Item.objects.create(
-            mode='task', title='T', project=self.project,
-            assignee_id=None, assignee_email='RYO@Shizuha.COM',
-        )
+        # PLAT-14303: guarded assignment-write fixture — strict-face contract.
+        with patch(
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
+        ):
+            item = Item.objects.create(
+                mode='task', title='T', project=self.project,
+                assignee_id=None, assignee_email='RYO@Shizuha.COM',
+            )
         self.client.force_authenticate(self.user)  # user.email == 'ryo@shizuha.com'
         self.assertEqual(self._post_comment(item).status_code, 201)
 
@@ -103,10 +108,15 @@ class PLAT257ParticipantCommentTests(APITestCase):
         # Stored assignee_email uses the agent-domain alias while the token/user
         # identity is the company-domain email. This must still be the same
         # participant and must bypass project membership gates.
-        item = Item.objects.create(
-            mode='task', title='T', project=self.project,
-            assignee_id=None, assignee_email='ryo@agents.shizuha.io',
-        )
+        # PLAT-14303: guarded assignment-write fixture — strict-face contract.
+        with patch(
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
+        ):
+            item = Item.objects.create(
+                mode='task', title='T', project=self.project,
+                assignee_id=None, assignee_email='ryo@agents.shizuha.io',
+            )
         self.client.force_authenticate(self.user)  # user.email == 'ryo@shizuha.com'
         self.assertEqual(self._post_comment(item).status_code, 201)
 
@@ -125,11 +135,20 @@ class PLAT257ParticipantCommentTests(APITestCase):
         self.assertEqual(self._post_comment(item).status_code, 400)
 
     def test_colliding_assignee_id_cannot_override_nonblank_email(self):
-        item = Item.objects.create(
-            mode='task', title='T', project=self.project,
-            assignee_id=self.user.id,
-            assignee_email='canonical-other@example.com',
-        )
+        # PLAT-14303: the fixture create is a guarded assignment write —
+        # adjudicates on the authoritative strict face, so arm the contract
+        # shape for fixture arming (the 400 under test comes from the comment
+        # POST's canonical-identity check, not from this create).
+        from unittest.mock import patch as _patch
+        with _patch(
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
+        ):
+            item = Item.objects.create(
+                mode='task', title='T', project=self.project,
+                assignee_id=self.user.id,
+                assignee_email='canonical-other@example.com',
+            )
         self.client.force_authenticate(self.user)
         self.assertEqual(self._post_comment(item).status_code, 400)
 
@@ -186,10 +205,15 @@ class PLAT257ParticipantPatchTests(APITestCase):
         self.assertEqual(self._patch_labels(item).status_code, 200)
 
     def test_assignee_agent_alias_can_patch_labels_in_nonmember_project(self):
-        item = Item.objects.create(
-            mode='task', title='T', project=self.project,
-            assignee_id=None, assignee_email='ryo@agents.shizuha.io',
-        )
+        # PLAT-14303: guarded assignment-write fixture — strict-face contract.
+        with patch(
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
+        ):
+            item = Item.objects.create(
+                mode='task', title='T', project=self.project,
+                assignee_id=None, assignee_email='ryo@agents.shizuha.io',
+            )
         self.client.force_authenticate(self.user)
         self.assertEqual(self._patch_labels(item).status_code, 200)
 
@@ -200,11 +224,16 @@ class PLAT257ParticipantPatchTests(APITestCase):
         self.assertIn(self._patch_labels(item).status_code, (403, 404))
 
     def test_colliding_id_cannot_patch_when_canonical_email_differs(self):
-        item = Item.objects.create(
-            mode='task', title='T', project=self.project,
-            assignee_id=self.user.id,
-            assignee_email='canonical-other@example.com',
-        )
+        # PLAT-14303: guarded assignment-write fixture — strict-face contract.
+        with patch(
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
+        ):
+            item = Item.objects.create(
+                mode='task', title='T', project=self.project,
+                assignee_id=self.user.id,
+                assignee_email='canonical-other@example.com',
+            )
         self.client.force_authenticate(self.user)
         self.assertIn(self._patch_labels(item).status_code, (403, 404))
 
@@ -215,11 +244,16 @@ class PLAT257ParticipantPatchTests(APITestCase):
             user_email=self.user.email,
             role='viewer',
         )
-        item = Item.objects.create(
-            mode='task', title='T', project=self.project,
-            assignee_id=self.user.id,
-            assignee_email='canonical-other@example.com',
-        )
+        # PLAT-14303: guarded assignment-write fixture — strict-face contract.
+        with patch(
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
+        ):
+            item = Item.objects.create(
+                mode='task', title='T', project=self.project,
+                assignee_id=self.user.id,
+                assignee_email='canonical-other@example.com',
+            )
         self.client.force_authenticate(self.user)
         self.assertEqual(self._patch_labels(item).status_code, 403)
 
@@ -240,11 +274,23 @@ class PLS415PermissionServiceParticipantScopingTests(APITestCase):
             name='Private org1', key='PATT', org_id=1,
             access_level='private', is_active=True,
         )
+        # PLAT-14303: every fixture in this class arms an assignment through
+        # _create_private_item — the guarded write adjudicates on the
+        # authoritative strict face, so patch THAT class-wide. The identity
+        # projection (identity_belongs_to_organization) legitimately keeps the
+        # non-strict face, so cover both — this fixture's intent is
+        # admin-authorizes-member in either contract.
         self.org_member = patch.object(
-            admin_service, 'is_org_member', return_value=True,
+            admin_service, 'check_org_membership_strict',
+            return_value={'is_member': True},
         )
         self.org_member.start()
         self.addCleanup(self.org_member.stop)
+        self.org_member_bool = patch.object(
+            admin_service, 'is_org_member', return_value=True,
+        )
+        self.org_member_bool.start()
+        self.addCleanup(self.org_member_bool.stop)
 
     def _create_private_item(self, item_key='PATT-1', **overrides):
         values = {

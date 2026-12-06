@@ -105,8 +105,8 @@ class ExternalMcpGatewayTests(APITestCase):
 
     def make_focus_root(self, title, *, workflow_name='simple', priority='urgent'):
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             root = Item.objects.create(
                 mode='task', project=self.project_a, title=title,
@@ -297,8 +297,8 @@ class ExternalMcpGatewayTests(APITestCase):
         """A newly assigned root cannot discard an already-started verdict."""
         self.make_focus_root('external settlement root')
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             active = Item.objects.create(
                 title='external review already started',
@@ -441,8 +441,8 @@ class ExternalMcpGatewayTests(APITestCase):
             name='Tenant A hidden project', key='TAH', org_id=2,
         )
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             hidden_root = Item.objects.create(
                 mode='task', project=hidden_project, item_key='TAH-1',
@@ -488,8 +488,8 @@ class ExternalMcpGatewayTests(APITestCase):
         self.item_a.assignee_id = 10
         self.item_a.assignee_email = 'owner@example.com'
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item_a.save(update_fields=[
                 'workflow_name', 'status', 'workflow_status', 'priority',
@@ -582,8 +582,8 @@ class ExternalMcpGatewayTests(APITestCase):
         self.item_a.assignee_id = 10
         self.item_a.assignee_email = 'owner@example.com'
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item_a.save(update_fields=[
                 'workflow_name', 'status', 'workflow_status', 'priority',
@@ -625,8 +625,8 @@ class ExternalMcpGatewayTests(APITestCase):
         upstream.assignee_id = 99
         upstream.assignee_email = 'upstream-owner@example.com'
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             upstream.save(update_fields=['assignee_id', 'assignee_email'])
         link = ItemLink(
@@ -649,8 +649,8 @@ class ExternalMcpGatewayTests(APITestCase):
         self.item_a.assignee_email = 'owner@example.com'
         self.item_a.priority = 'urgent'
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item_a.save(update_fields=[
                 'assignee_id', 'assignee_email', 'priority',
@@ -774,8 +774,8 @@ class ExternalMcpGatewayTests(APITestCase):
         self.item_a.assignee_id = 999
         self.item_a.assignee_email = 'someone-else@example.com'
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item_a.save(
                 update_fields=[
@@ -802,8 +802,8 @@ class ExternalMcpGatewayTests(APITestCase):
         self.item_a.assignee_id = 10
         self.item_a.assignee_email = 'owner@example.com'
         with patch(
-            'tasks.services.admin_service.admin_service.is_org_member',
-            return_value=True,
+            'tasks.services.admin_service.admin_service.check_org_membership_strict',
+            return_value={'is_member': True},
         ):
             self.item_a.save(update_fields=['assignee_id', 'assignee_email'])
         ok = self.call_tool_with_auth(

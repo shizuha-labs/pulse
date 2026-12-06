@@ -94,8 +94,8 @@ class PLS720PathsAgreeTest(TestCase):
         return [
             patch('tasks.services.admin_service.admin_service.get_organization',
                   side_effect=lambda org_id: {'id': int(org_id), 'slug': 'shizuha'}),
-            patch('tasks.services.admin_service.admin_service.is_org_member',
-                  return_value=True),
+            patch('tasks.services.admin_service.admin_service.check_org_membership_strict',
+                  return_value={'is_member': True}),
             patch('tasks.user_service.user_service.get_user_by_email',
                   return_value=info),
             patch('tasks.user_service.user_service.get_user_by_id',
