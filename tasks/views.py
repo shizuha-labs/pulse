@@ -14835,7 +14835,7 @@ def _external_mcp_available_transitions(item, owner_email=None, owner_user_id=No
         }
         for t in transitions
         if (t.to_status != current_status or t.post_functions)
-        and not WorkflowService._check_transition_conditions(t, item, principal)
+        and WorkflowService._check_transition_conditions(t, item, principal)
     ]
 
 
