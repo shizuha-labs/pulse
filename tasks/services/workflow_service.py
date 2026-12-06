@@ -5794,6 +5794,31 @@ class WorkflowService:
         return receipt_image == event_image
 
     @staticmethod
+    def _focused_qa_child_has_live_probe(item, deploy_event=None):
+        """PLS-1275: the parent's live-probe leg is satisfied by a typed
+        ``receipt.live_probe_passed`` minted on a non-terminal scoped
+        ``task.focused_qa`` receipt child bound to this item (spawned by the
+        close gate via ``ensure_live_probe_receipt_child``).
+
+        This is the parent←child direction of the PLAT-7600 leg→origin
+        inheritance: the scoped child verifies the parent's deployment, so the
+        child's receipt is the parent's live signal. The parent item itself is
+        NEVER reassigned to qa for this leg.
+        """
+        if deploy_event is None:
+            return False
+        try:
+            from .focused_qa_disposition import _non_terminal_receipt_children
+            for child in _non_terminal_receipt_children(item)[:5]:
+                if WorkflowService._item_has_typed_live_probe(
+                    child, deploy_event=deploy_event,
+                ):
+                    return True
+        except Exception:
+            logger.debug('PLS-1275 receipt-child probe check failed', exc_info=True)
+        return False
+
+    @staticmethod
     def _item_has_typed_live_probe(item, deploy_event=None):
         """Typed live-probe receipt — immutable mechanical comment only.
 
@@ -7255,6 +7280,12 @@ class WorkflowService:
                     WorkflowService._has_typed_deploy_verify_failed(item)
                     and WorkflowService._failed_verdict_correlates_event(item, ev)
                 )
+                # PLS-1275: the scoped focused-QA receipt child spawned by the
+                # close gate carries the QA-team-issued receipt — the parent
+                # stays on its owning lane and consumes the child's receipt.
+                or WorkflowService._focused_qa_child_has_live_probe(
+                    item, deploy_event=ev,
+                )
             ):
                 missing.append(WorkflowService._MISSING_LIVE_PROBE)
 
@@ -7552,6 +7583,100 @@ class WorkflowService:
             logger.exception("PLS-675: failed to create deploy-verify gate block audit comment")
 
     @staticmethod
+    def _handle_missing_live_probe_leg(item, key, mode):
+        """PLS-1275: carry the QA-receipt leg on a scoped child, fail loud on
+        capability gaps. Returns the note appended to the gate refusal text.
+
+        Defect class (PLAT-8780: PLAT-6008 / ORIG-270 / PLS-778): responders
+        satisfied the QA-team-issued ``receipt.live_probe_passed`` demand by
+        reassigning the WHOLE parent to team ``qa`` — but the verification
+        requires ``kubeconfig``, which no QA seat holds, so the parent
+        stranded group-queued on qa for 161h+ while the owning lane lost it.
+
+        This handler (best-effort; never masks the gate refusal):
+        1. spawns (idempotently) the scoped ``task.focused_qa`` receipt child
+           filed to qa — the parent stays on its owning lane;
+        2. checks whether any live QA seat holds the verification
+           capabilities; if none does, the note names the requirement
+           UNSATISFIABLE so the responder uses a role-gated waiver instead of
+           reassigning the parent into a structurally incapable lane.
+        """
+        try:
+            from .focused_qa_disposition import (
+                LIVE_PROBE_RECEIPT_REQUIRED_CAPABILITIES,
+                ensure_live_probe_receipt_child,
+            )
+            merged_heads = WorkflowService._merged_pr_heads(item)
+            ev = None
+            if merged_heads:
+                ev = WorkflowService._find_correlated_deploy_event(
+                    item, merged_heads,
+                )
+            else:
+                ev = WorkflowService._projected_qa_deploy_event(item)
+            if ev is None:
+                # No correlated deployment to bind the receipt to — the
+                # missing-class list already carries the correlation classes;
+                # nothing to spawn against.
+                return ''
+            child, created = ensure_live_probe_receipt_child(item, ev)
+            child_key = getattr(child, 'item_key', None) or f'#{child.pk}'
+
+            # Capability-aware fail-loud: does ANY live QA seat hold the
+            # verification capabilities? Read-only diagnostic — no assignment,
+            # no capacity reservation, no seat wake.
+            capable_seat = None
+            try:
+                from .routing_authority import routing_candidate_snapshot_for_item
+                snapshot = routing_candidate_snapshot_for_item('qa', item)
+                candidates = [
+                    (row.get('email') or '').strip().lower()
+                    for row in (snapshot.get('candidates') or [])
+                ]
+                required = set(LIVE_PROBE_RECEIPT_REQUIRED_CAPABILITIES)
+                for email in candidates:
+                    if not email:
+                        continue
+                    if not WorkflowService._is_agent_available_for_assignment(
+                        email,
+                    ):
+                        continue
+                    if WorkflowService._seat_satisfies_required_capability(
+                        email, required, item=item,
+                    ):
+                        capable_seat = email
+                        break
+            except Exception:
+                logger.debug(
+                    'PLS-1275 capability probe failed (fail-open to spawn note)',
+                    exc_info=True,
+                )
+
+            if capable_seat:
+                return (
+                    f"PLS-1275: the QA-receipt leg is carried by scoped "
+                    f"focused-QA child {child_key} "
+                    f"({'spawned' if created else 'already open'}) — do NOT "
+                    f"reassign this item to qa; the child's typed "
+                    f"receipt.live_probe_passed satisfies this leg. "
+                )
+            return (
+                f"PLS-1275: the QA-receipt leg is carried by scoped "
+                f"focused-QA child {child_key} "
+                f"({'spawned' if created else 'already open'}), BUT no live QA "
+                f"seat holds the verification capabilities "
+                f"[{', '.join(LIVE_PROBE_RECEIPT_REQUIRED_CAPABILITIES)}] — "
+                f"the requirement is UNSATISFIABLE by team qa as staffed. "
+                f"Do NOT reassign this item to qa (that strands it: "
+                f"PLAT-6008/ORIG-270/PLS-778). Close via a role-gated durable "
+                f"waiver (receipt.deploy_verify_waiver) or staff a capable "
+                f"QA seat. "
+            )
+        except Exception:
+            logger.exception('PLS-1275: live-probe receipt-child handling failed')
+            return ''
+
+    @staticmethod
     def _validate_deploy_verify_gate(item, new_status):
         """PLS-675 / PLAT-1351 v4 deploy-verify close gate.
 
@@ -7646,6 +7771,12 @@ class WorkflowService:
             acceptance_mode=mode,
             missing_classes=missing,
         )
+        receipt_child_note = ''
+        if WorkflowService._MISSING_LIVE_PROBE in missing:
+            receipt_child_note = (
+                WorkflowService._handle_missing_live_probe_leg(item, key, mode)
+                or ''
+            )
         missing_txt = ', '.join(missing)
         raise WorkflowValidationError(
             f"Cannot close {key}: acceptance_mode={mode}; missing evidence "
@@ -7662,6 +7793,7 @@ class WorkflowService:
             f"Ordinary mutable comments are never authority; client-writable "
             f"metadata identity claims are forgeable and not trusted. "
             f"Open linked PRs block terminal close (PLAT-4719). "
+            f"{receipt_child_note}"
             f"(Kill-switch: PULSE_DEPLOY_VERIFY_GATE_ENABLED.)"
         )
 
