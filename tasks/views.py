@@ -19094,6 +19094,11 @@ def pulse_metrics(request):
     # rendered (zero-filled) so an absent series is not mistaken for no churn.
     from .services.assignment_shadow import render_assignment_shadow_metrics
     body = body.rstrip('\n') + '\n' + render_assignment_shadow_metrics()
+    # PLS-1484 P1 (shadow): assignment churn / owner-tenure / time-to-claim
+    # telemetry — the queue-mode pilot baseline. No behaviour change; the
+    # family is always rendered (zero-filled).
+    from .services.assignment_churn_metrics import render_assignment_churn_metrics
+    body = body.rstrip('\n') + '\n' + render_assignment_churn_metrics()
     # PLS-728: project-membership projection serve outcomes — the family is
     # always rendered (zero-filled) so a detector can alert on absent() as well
     # as on `unavailable` increments.
