@@ -117,6 +117,23 @@ _PATTERNS: list[_Pattern] = [
 
 REDACTION_PLACEHOLDER = "[REDACTED:{name}]"
 
+# The fixed prefix every redaction placeholder starts with (PLS-1454): evidence
+# that secret material was present even though the value itself was redacted.
+REDACTED_MARKER = "[REDACTED:"
+
+
+def carried_secrets(text: str) -> bool:
+    """True if *text* carries secret evidence.
+
+    Matches a raw credential pattern (``has_secrets``) OR the scanner's own
+    ``[REDACTED:<name>]`` placeholder — a marker is evidence that secret
+    material was present, so secret-evidence gates treat it the same as the
+    raw value (PLS-1454: fail-closed on typed-evidence HOLDs).
+    """
+    if not text:
+        return False
+    return has_secrets(text) or REDACTED_MARKER in text
+
 
 @dataclass(frozen=True)
 class SecretMatch:

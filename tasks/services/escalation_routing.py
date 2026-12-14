@@ -15,7 +15,7 @@ import json
 import logging
 import re
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any
 
@@ -34,7 +34,7 @@ from ..models import (
     ItemLink,
     RoutingTeam,
 )
-from ..secret_scanner import has_secrets
+from ..secret_scanner import carried_secrets
 from .permissions import PermissionService
 
 
@@ -104,6 +104,12 @@ class _PreparedEvidence:
     canonical_without_request: str
     normalized: dict
     validation_reason: str = ""
+    # PLS-1454: bounded per-key detail for structural rejections (missing /
+    # unexpected key names, accepted enum slugs, accepted pairings). Key NAMES
+    # only — payload values are never echoed. Empty on success and on any
+    # rejection that supersedes the gate which produced it (e.g. the
+    # secret-material override clears stale detail).
+    validation_detail: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,30 @@ def _parse_request_id(raw: Any, *, fallback_material: str) -> tuple[uuid.UUID, s
 
 def _bounded_string(value: Any, *, minimum: int, maximum: int) -> bool:
     return isinstance(value, str) and minimum <= len(value.strip()) <= maximum
+
+
+def _bounded_key_names(values: Any, *, limit: int = 8, cap: int = 60) -> list[str]:
+    """PLS-1454: bounded, sorted key-name echo for rejection detail.
+
+    Only key NAMES from the caller's payload — never values — and each name is
+    truncated so a hostile or bloated envelope cannot bloat the HOLD.
+    """
+    if not isinstance(values, (set, frozenset, list, tuple)):
+        return []
+    names = sorted({str(v)[:cap] for v in values if isinstance(v, (str, int))})
+    return names[:limit]
+
+
+def _key_set_detail(required: set[str], actual: Any) -> dict:
+    actual_keys = actual if isinstance(actual, dict) else {}
+    missing = [k for k in required if k not in actual_keys]
+    unexpected = [k for k in actual_keys if k not in required]
+    detail: dict = {}
+    if missing:
+        detail["missing"] = _bounded_key_names(missing)
+    if unexpected:
+        detail["unexpected"] = _bounded_key_names(unexpected)
+    return detail
 
 
 def _resolve_source_refs(item: Item, user, refs: Any) -> tuple[list[dict], str]:
@@ -251,18 +281,26 @@ def _prepare_evidence(item: Item, user, raw: Any) -> _PreparedEvidence:
 
     schema = raw.get("schema") if isinstance(raw.get("schema"), str) else ""
     reason = ""
-    if not isinstance(raw, dict) or not raw:
-        reason = "missing_evidence_schema"
-    elif set(raw) != TOP_KEYS:
-        reason = "evidence_keys_invalid"
-    elif schema != SCHEMA:
-        reason = "missing_evidence_schema" if not schema else "unknown_evidence_schema"
+    detail: dict = {}
+    # PLS-1454 ordering: the secret-material scan precedes every structural
+    # gate — security precedence, so a secret-laden payload is flagged as
+    # secret_material_forbidden regardless of structural validity.
+    # Never persist credential material — or its redaction markers — in a
+    # typed HOLD. PLS-1454: carried_secrets treats the scanner's own
+    # [REDACTED:<name>] placeholder as secret evidence, same as a raw value.
+    if any(carried_secrets(value) for value in _all_strings(raw)):
+        reason = "secret_material_forbidden"
+        detail = {}  # PLS-1454: nothing structural outlives the override
+    if not reason:
+        if not isinstance(raw, dict) or not raw:
+            reason = "missing_evidence_schema"
+        elif set(raw) != TOP_KEYS:
+            reason = "evidence_keys_invalid"
+            detail = _key_set_detail(TOP_KEYS, raw)
+        elif schema != SCHEMA:
+            reason = "missing_evidence_schema" if not schema else "unknown_evidence_schema"
     if not reason:
         reason = request_reason or expected_reason
-
-    # Never persist credential material even in a typed HOLD.
-    if any(has_secrets(value) for value in _all_strings(raw)):
-        reason = "secret_material_forbidden"
 
     dep = raw.get("dependency")
     tech = raw.get("technical_action")
@@ -271,12 +309,16 @@ def _prepare_evidence(item: Item, user, raw: Any) -> _PreparedEvidence:
     if not reason:
         if not isinstance(dep, dict) or set(dep) != DEPENDENCY_KEYS:
             reason = "dependency_malformed"
+            detail = _key_set_detail(DEPENDENCY_KEYS, dep)
         elif dep.get("evidence_class") not in EVIDENCE_CLASSES:
             reason = "evidence_class_invalid"
+            detail = {"accepted": sorted(EVIDENCE_CLASSES)}
         elif dep.get("requested_kind") not in REQUESTED_KINDS:
             reason = "requested_kind_invalid"
+            detail = {"accepted": sorted(REQUESTED_KINDS)}
         elif dep.get("holder_type") not in HOLDER_TYPES:
             reason = "holder_type_invalid"
+            detail = {"accepted": sorted(HOLDER_TYPES)}
         elif not _bounded_string(dep.get("requested_subject"), minimum=1, maximum=400):
             reason = "requested_subject_invalid"
         elif not _bounded_string(dep.get("holder_ref"), minimum=1, maximum=200):
@@ -296,6 +338,19 @@ def _prepare_evidence(item: Item, user, raw: Any) -> _PreparedEvidence:
         )
         if not valid_pair:
             reason = "evidence_holder_conflict"
+            # klass/holder/kind are validated enum members by this point, so
+            # echoing them is safe; the pairings are the contract.
+            detail = {
+                "submitted": {"evidence_class": klass, "holder_type": holder, "requested_kind": kind},
+                "accepted_pairings": [
+                    "human_held_source_evidence|operator_decision|operator_held_credential_access "
+                    "with holder_type operator|admin_ops|external_authority (any requested_kind)",
+                    "human_physical_action with holder_type physical_operator "
+                    "and requested_kind physical_action",
+                    "internal_capability_gap with holder_type service_team "
+                    "and requested_kind technical_action",
+                ],
+            }
 
     dep_refs: list[dict] = []
     if not reason:
@@ -305,6 +360,7 @@ def _prepare_evidence(item: Item, user, raw: Any) -> _PreparedEvidence:
     if not reason and tech is not None:
         if not isinstance(tech, dict) or set(tech) != TECHNICAL_KEYS:
             reason = "technical_action_malformed"
+            detail = _key_set_detail(TECHNICAL_KEYS, tech)
         elif dep["evidence_class"] not in OPERATOR_CLASSES:
             reason = "technical_action_without_operator_dependency"
         elif tech.get("independently_executable") is not True:
@@ -340,6 +396,7 @@ def _prepare_evidence(item: Item, user, raw: Any) -> _PreparedEvidence:
         canonical_without_request=canonical_material,
         normalized=normalized,
         validation_reason=reason,
+        validation_detail=detail,
     )
 
 
@@ -837,14 +894,21 @@ def _record_blocker_decision(parent: Item, decision: _BlockerDecision) -> None:
     ))
 
 
-def _schema_repair_notice(item: Item, reason: str, expected_generation: int) -> str:
+def _schema_repair_notice(
+    item: Item, reason: str, expected_generation: int,
+    validation_detail: dict | None = None,
+) -> str:
     parent = item.item_key or str(item.pk)
+    detail_lines = ""
+    if validation_detail:
+        rendered = json.dumps(validation_detail, sort_keys=True, ensure_ascii=False)
+        detail_lines = f"\n**Per-key detail (PLS-1454):** `{rendered[:600]}`\n"
     return f"""\
 ## Escalation evidence repair required
 
 This is an agent-doable typed-evidence repair, not the holder-controlled
 dependency itself. Pulse rejected the parent transition with
-`{reason}`. Release this repair blocker, let **{parent}** auto-resume, then
+`{reason}`.{detail_lines} Release this repair blocker, let **{parent}** auto-resume, then
 retry the operator-bound transition with a fresh UUID and this complete shape:
 
 ```json
@@ -888,6 +952,7 @@ def _annotate_schema_repair_blocker(
     *,
     reason: str,
     expected_generation: int,
+    validation_detail: dict | None = None,
 ) -> None:
     """Make every typed-evidence HOLD self-repairing for the owning agent."""
     repair_marker = "## Escalation evidence repair required"
@@ -906,6 +971,7 @@ def _annotate_schema_repair_blocker(
     if not reason:
         metadata = dict(blocker.metadata or {})
         metadata.pop("escalation_validation_reason", None)
+        metadata.pop("escalation_validation_detail", None)
         changed_fields = []
         for key in ("escalation_schema_repair", "escalation_expected_generation"):
             metadata.pop(key, None)
@@ -928,8 +994,10 @@ def _annotate_schema_repair_blocker(
         "escalation_validation_reason": reason,
         "escalation_expected_generation": expected_generation,
     })
+    if validation_detail:
+        metadata["escalation_validation_detail"] = validation_detail
     title = f"[SCHEMA REPAIR: {reason}] {title}"
-    notice = _schema_repair_notice(item, reason, expected_generation)
+    notice = _schema_repair_notice(item, reason, expected_generation, validation_detail)
     description = notice + description
 
     blocker.title = title[:400]
@@ -942,6 +1010,7 @@ def _prepare_required_blocker(
     item: Item, plan: _Plan, transition, *, pre: dict, user, screen_data: dict,
     prepared: _PreparedEvidence | None = None,
     repair_reason: str = "", expected_generation: int = 0,
+    validation_detail: dict | None = None,
 ) -> _BlockerDecision:
     """Materialize the PLAT-4215 blocker before a typed plan enters blocked.
 
@@ -1193,6 +1262,7 @@ def _prepare_required_blocker(
         item,
         reason=repair_reason,
         expected_generation=expected_generation,
+        validation_detail=validation_detail,
     )
     if dependency_key:
         meta = dict(blocker.metadata or {})
@@ -1864,6 +1934,7 @@ class EscalationRoutingService:
                     screen_data=screen_data, prepared=prepared,
                     repair_reason=prepared.validation_reason,
                     expected_generation=latest_generation + 1,
+                    validation_detail=prepared.validation_detail,
                 )
                 blocker_child = blocker_decision.blocker
                 if blocker_decision.parent_group:
@@ -1904,6 +1975,7 @@ class EscalationRoutingService:
                 prepared=None if dependency_mismatch else prepared,
                 repair_reason=prepared.validation_reason,
                 expected_generation=latest_generation + 1,
+                validation_detail=prepared.validation_detail,
             )
             blocker_child = blocker_decision.blocker
             if blocker_decision.parent_group:
@@ -2330,6 +2402,12 @@ class EscalationRoutingService:
                         else pre["status"]
                     ),
                     pre.get("assignment_group") or "",
+                    # PLS-1454: the fail-loud HOLD must tolerate a group-owned
+                    # park exactly like the main typed-plan path (472/478
+                    # precedent) — _postcondition's group-owned tolerance is
+                    # guarded by _team_registered_for_item, so no unregistered
+                    # team can absorb the hold.
+                    allow_group_owned_destination=True,
                 )
                 blocker_decision = _BlockerDecision()
                 blocker_child = None
@@ -2341,6 +2419,17 @@ class EscalationRoutingService:
                         if pre.get("assignment_group") and pre.get("assignee_id") and pre.get("assignee_email")
                         else "admin-ops"
                     ),
+                    # PLS-1454: forced-hold plans are built positionally and
+                    # never set the group-owned tolerance, so a group-owned
+                    # park (no resolvable live member on the target operator
+                    # team) passed _assign_group with assignee None and then
+                    # failed postcondition_assignee_missing — _PlanFailure,
+                    # atomic rollback, 503 escalation_hold_commit_failed, HOLD
+                    # never commits (the shion PLAT-14445 face). Mirror the
+                    # main typed-plan path (472/478); _postcondition keeps its
+                    # _team_registered_for_item guard, so an unregistered team
+                    # still cannot absorb the hold.
+                    allow_group_owned_destination=True,
                 )
                 plan = _canonicalize_hold_plan(item, plan)
                 blocker_decision = _prepare_required_blocker(
