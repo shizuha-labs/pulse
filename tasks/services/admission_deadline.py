@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Optional
+from typing import Callable, Optional
 
 from .admission_constants import (
     ASYNC_REJECT_THRESHOLD_S,

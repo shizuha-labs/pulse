@@ -36,10 +36,18 @@ PHASE_PROOF_WINDOW_S = 9.75
 PHASE_WIRE_CUTOFF_S = 10.0
 
 # --- §10-gated reference constants (widening requires Architecture re-review)
+# HLD v12 §8 reference constants, verbatim semantics: "application mutation
+# wire cutoff 10 s; normal drain target 15 s; REST/MCP graceful timeout 20 s;
+# serving-process supervisor stopwait 30 s; current pod grace 150 s ...;
+# observer relist interval <=60 s; finalizer-stuck alert threshold pod grace
+# + 30 s." (The 2026-09-09 seed pinned 150.0 under the relist name -- the HLD's
+# relist bound is 60 s and 150 s is the pod grace; corrected 2026-12-14.)
 REFERENCE_DRAIN_ACK_BUDGET_S = 15.0
 REFERENCE_QUIESCE_BUDGET_S = 20.0
 REFERENCE_TERMINATE_BUDGET_S = 30.0
-REFERENCE_OBSERVER_RELIST_BUDGET_S = 150.0
+REFERENCE_POD_GRACE_S = 150.0
+REFERENCE_OBSERVER_RELIST_INTERVAL_S = 60.0
+REFERENCE_FINALIZER_STUCK_ALERT_S = REFERENCE_POD_GRACE_S + 30.0
 
 # §5.2 unwind reserve: downstream PostgreSQL timeouts sit strictly below the
 # remaining budget by at least this much so the handler can still unwind and
@@ -64,7 +72,9 @@ _REFERENCE_CONSTANTS = (
     REFERENCE_DRAIN_ACK_BUDGET_S,
     REFERENCE_QUIESCE_BUDGET_S,
     REFERENCE_TERMINATE_BUDGET_S,
-    REFERENCE_OBSERVER_RELIST_BUDGET_S,
+    REFERENCE_POD_GRACE_S,
+    REFERENCE_OBSERVER_RELIST_INTERVAL_S,
+    REFERENCE_FINALIZER_STUCK_ALERT_S,
 )
 
 
