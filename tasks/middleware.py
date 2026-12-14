@@ -408,3 +408,41 @@ class ServiceAccessMiddleware:
         except Exception:
             # Observability must never break the auth/deny path.
             pass
+
+
+class AdmissionBudgetMiddleware:
+    """PLAT-8195 §5.2 shadowed request-layer binding (slice 2, §11 partition).
+
+    Mints the request ``Deadline`` at the gateway-equivalent layer (the §5.1
+    budget-class table applied to the request), attaches it to the request,
+    and hands a fixed observation dict to an injected sink. SHADOW-ONLY by
+    design: this middleware never bypasses the chain, never constructs a
+    response, and returns ``get_response(request)`` unconditionally —
+    enforcement activates only after the §6.4 mutation-contract registry
+    gate (slice 3) and slice 4's observer are live. ``PULSE_ADMISSION_SHADOW``
+    (default '1') switches the shadow; '0' is an inert pass-through.
+    """
+
+    def __init__(self, get_response, observer=None, membership_provider_check=None):
+        self.get_response = get_response
+        self._observer = observer or (lambda observation: None)
+        self._membership_check = membership_provider_check or (lambda request: False)
+
+    def __call__(self, request):
+        from django.conf import settings
+
+        if str(getattr(settings, "PULSE_ADMISSION_SHADOW", "1")) != "1":
+            return self.get_response(request)
+        try:
+            from tasks.services import admission_bindings as ab
+            from tasks.services.admission_deadline import Deadline
+
+            budget_class = ab.classify_budget_class(
+                request.method, request.path, self._membership_check(request)
+            )
+            deadline = Deadline.mint(budget_class)
+            ab.bind_request_deadline(request, deadline)
+            self._observer(ab.shadow_observation(request.method, request.path, budget_class, deadline))
+        except Exception:  # shadow must never break the request path
+            pass
+        return self.get_response(request)
